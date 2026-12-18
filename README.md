@@ -32,39 +32,57 @@ With VRPC, making a Python class remotely accessible requires almost zero API co
 
 ```python
 # backend.py
-import time
+import asyncio
+
 from vrpc import VrpcAdapter, VrpcAgent
+
 
 class DataProcessor:
     def __init__(self, dataset_name):
         self.dataset_name = dataset_name
-        self.progress = 0
+        self._listeners = []
 
-    def process_data(self, factor):
+    def on_progress(self, listener):
+        # VRPC seamlessly proxies this listener over the network!
+        self._listeners.append(listener)
+
+    async def process_data(self, factor):
         print(f"Processing {self.dataset_name} with factor {factor}...")
-        time.sleep(2) # Simulate heavy work
+        for percent in range(20, 101, 20):
+            await asyncio.sleep(0.5)  # Simulate heavy work
+            for listener in self._listeners:
+                listener(percent)
         return [x * factor for x in range(5)]
 
-    def on_progress(self, callback):
-        # VRPC seamlessly proxies this callback over the network!
-        for i in range(1, 6):
-            time.sleep(0.5)
-            self.progress = i * 20
-            callback(self.progress)
 
 # 1. Register the class
 VrpcAdapter.register(DataProcessor)
 
+
 # 2. Start the Agent
-if __name__ == "__main__":
+async def main():
     agent = VrpcAgent(
         domain="my_domain",
         agent="python_backend",
-        broker="mqtts://broker.hivemq.com:8883"
+        broker="mqtts://broker.hivemq.com:8883",
     )
-    print("Python Backend is online!")
-    agent.serve()
+    agent.on("connect", lambda: print("Python Backend is online!"))
+    await agent.serve()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
 ```
+
+The agent runs your code in its `asyncio` event loop, one call next to the
+other. A function that takes time is a coroutine and awaits what it waits
+for - `await asyncio.sleep(0.5)`, never `time.sleep(0.5)`, which would keep
+the whole agent waiting. Work that really blocks, like a heavy computation or
+a library that knows no `asyncio`, goes to a thread:
+`await asyncio.to_thread(crunch, data)` (before Python 3.9
+`loop.run_in_executor(None, crunch, data)`). Whatever a function returns to
+be awaited - a coroutine, a task, a future - reaches the caller once it is
+done.
 
 ### Declare what changes nothing
 
@@ -98,35 +116,40 @@ Once your Python agent is running, you can interact with it transparently from a
 
 ```python
 # client.py
+import asyncio
+
 from vrpc import VrpcClient
 
-def run():
+
+async def main():
     client = VrpcClient(
         domain="my_domain",
-        broker="mqtts://broker.hivemq.com:8883"
+        broker="mqtts://broker.hivemq.com:8883",
     )
+    await client.connect()
 
     # Create a remote instance of your Python class
-    processor = client.create(
+    processor = await client.create(
         agent="python_backend",
         class_name="DataProcessor",
-        args=["sales_data_2026"]
+        args=["sales_data_2026"],
     )
 
     # Listen to remote callbacks across the network!
     def handle_progress(percent):
         print(f"Remote progress: {percent}%")
 
-    processor.on_progress(handle_progress)
+    await processor.on_progress(handle_progress)
 
     # Call functions natively
-    result = processor.process_data(42)
+    result = await processor.process_data(42)
     print(f"Processing complete. Result: {result}")
 
-    client.end()
+    await client.end()
+
 
 if __name__ == "__main__":
-    run()
+    asyncio.run(main())
 ```
 
 ## The VRPC Ecosystem

@@ -13,9 +13,19 @@ import aiomqtt
 from nanoid import generate as nanoid
 from pyee.asyncio import AsyncIOEventEmitter as EventEmitter
 
+from ._mqtt import (
+    KEEPALIVE,
+    RECONNECT_PERIOD,
+    connection_options,
+    is_refusal,
+    next_delay,
+)
+
 logger = logging.getLogger(__name__)
 
 VRPC_PROTOCOL_VERSION = 3
+
+_CLIENT_INFO = "/__clientInfo__"
 
 
 class _VrpcProxy:
@@ -31,7 +41,7 @@ class _VrpcProxy:
     def __getattr__(self, name):
         async def remote_method(*args):
             return await self._client._call_remote_method(
-                self._agent, self._instance, name, list(args)
+                self._agent, self._class_name, self._instance, name, list(args)
             )
 
         return remote_method
@@ -58,7 +68,20 @@ class _VrpcProxy:
 
 
 class VrpcClient(EventEmitter):
-    """Client for creating proxies and remotely calling functions."""
+    """
+    Client for creating proxies and remotely calling functions.
+
+    Events:
+      connect: the client is connected, and the broker took its subscriptions
+      offline: the broker could not be reached, or the connection is lost
+      reconnect: the client tries its broker again
+      error (exception): the broker refused the client
+      agent (info): an agent announced itself, or went offline
+      class (info): an agent announced what a class offers
+      instanceNew (names, where): shared instances that are new
+      instanceGone (names, where): shared instances that are gone
+      end: the client was ended
+    """
 
     def __init__(
         self,
@@ -91,6 +114,7 @@ class VrpcClient(EventEmitter):
         self.identity = identity
         self.qos = 0 if best_effort else 1
         self.requires_schema = requires_schema
+        self._connection = connection_options(broker)
 
         self._instance = nanoid(size=8)
         self.vrpc_client_id = self._create_vrpc_client_id()
@@ -103,43 +127,54 @@ class VrpcClient(EventEmitter):
         self._proxies = {}
         self._invoke_id = 0
         self._client = None
-        self._background_task = None
+        # The task that keeps the connection
+        self._runner = None
+        self._connected = None
+        self._is_connected = False
+        self._keep_trying = False
+        self._failure = None
 
-    async def connect(self):
-        """Connects to the MQTT broker and starts listening for messages."""
-        if self._client:
-            return
+        self.on("error", lambda err: logger.debug(f"Client error: {err}"))
 
-        username = self.username
-        password = self.password
-        if self.token:
-            username = username or f"{self.domain}:client@{platform.node()}-py"
-            password = self.token
+    async def connect(self, keep_trying: bool = False):
+        """
+        Connects to the broker and returns once requests can be sent. A
+        connection that is lost later comes back by itself.
 
-        will = aiomqtt.Will(
-            topic=f"{self.vrpc_client_id}/__clientInfo__",
-            payload=json.dumps({"status": "offline"}),
-            qos=self.qos,
-            retain=True,
-        )
+        :param keep_trying: tries a broker that is not there again and again
+            instead of raising what kept the client from connecting
+        """
+        if not self._runner or self._runner.done():
+            self._keep_trying = keep_trying
+            self._failure = None
+            self._connected = asyncio.Event()
+            self._runner = asyncio.ensure_future(self._run())
+        connected = asyncio.ensure_future(self._connected.wait())
+        try:
+            await asyncio.wait(
+                {connected, self._runner}, return_when=asyncio.FIRST_COMPLETED
+            )
+        finally:
+            connected.cancel()
+        if not self._connected.is_set():
+            raise self._failure or RuntimeError("The client was ended")
 
-        self._client = aiomqtt.Client(
-            hostname=self.broker.split("://")[1].split(":")[0],
-            port=int(self.broker.split(":")[-1]),
-            username=username,
-            password=password,
-            identifier=self.mqtt_client_id,
-            will=will,
-            tls_params=aiomqtt.TLSParameters() if "mqtts" in self.broker else None,
-        )
-
-        self._background_task = asyncio.create_task(self._message_loop())
+    async def end(self):
+        """Says goodbye to the agents it used and disconnects."""
+        runner = self._runner
+        if runner and not runner.done():
+            runner.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await runner
+        self._is_connected = False
+        for future in self._pending_calls.values():
+            if not future.done():
+                future.set_exception(RuntimeError("The client was ended"))
+        self._pending_calls.clear()
+        self.emit("end")
 
     async def delete(self, instance: str, agent: str = None, class_name: str = None):
         """Deletes a remote instance."""
-        if not self._client or not self._client._connected:
-            raise RuntimeError("Client is not connected")
-
         if agent is None or class_name is None:
             agent, class_name = await self._find_instance_info(
                 instance, agent, class_name
@@ -158,9 +193,6 @@ class VrpcClient(EventEmitter):
         self, class_name: str, function_name: str, args: list = None, agent: str = None
     ):
         """Calls a method on all shared instances of a class and aggregates the results."""
-        if not self._client or not self._client._connected:
-            raise RuntimeError("Client is not connected")
-
         args = args or []
         agent = agent or self.default_agent
 
@@ -190,69 +222,152 @@ class VrpcClient(EventEmitter):
         topic = f"{self.domain}/{agent}/{class_name}/__static__/__callAll__"
         return await self._execute_remote_call(topic, json_obj)
 
-    async def _message_loop(self):
-        """The main loop for connecting and handling incoming messages."""
-        try:
-            async with self._client as client:
-                await self._handle_connect()
-                async for message in client.messages:
-                    await self._handle_message(message)
-        except aiomqtt.MqttError as error:
-            logger.error(f"Client MQTT Error: {error}")
-            self.emit("error", error)
-        except asyncio.CancelledError:
-            logger.info("Client message loop cancelled.")
+    # --- Connection ---
+
+    async def _run(self):
+        """Keeps a connection to the broker, until cancelled"""
+        delay = RECONNECT_PERIOD
+        is_first = True
+        while True:
+            try:
+                async with self._connect() as client:
+                    self._client = client
+                    try:
+                        await self._handle_connect()
+                        is_first = False
+                        delay = RECONNECT_PERIOD
+                        async for message in client.messages:
+                            await self._handle_message(message)
+                    except asyncio.CancelledError:
+                        # A broker sends a will only for a connection that
+                        # broke: a client that ends says so itself (CL-4)
+                        await self._say_goodbye()
+                        raise
+            except aiomqtt.MqttError as error:
+                if is_refusal(error):
+                    self.emit("error", error)
+                if is_first and not self._keep_trying:
+                    # for connect() to raise
+                    self._failure = error
+                    return
+                logger.warning(f"No connection to {self.broker}: {error}")
+                delay = next_delay(delay, error)
+                self.emit("offline")
+            finally:
+                self._client = None
+                self._is_connected = False
+            await asyncio.sleep(delay)
+            self.emit("reconnect")
+
+    def _connect(self):
+        username = self.username
+        password = self.password
+        if self.token:
+            username = username or f"{self.domain}:client@{platform.node()}-py"
+            password = self.token
+        return aiomqtt.Client(
+            **self._connection,
+            username=username,
+            password=password,
+            identifier=self.mqtt_client_id,
+            keepalive=KEEPALIVE,
+            # only what agents announce is retained (TR-4)
+            will=aiomqtt.Will(
+                topic=f"{self.vrpc_client_id}{_CLIENT_INFO}",
+                payload=json.dumps({"status": "offline"}),
+                qos=self.qos,
+                retain=False,
+            ),
+        )
 
     async def _handle_connect(self):
-        """Subscribes to topics after a successful connection."""
-        logger.info("Client connected successfully.")
+        """
+        Subscribes after every connect (TR-2). No request is sent before the
+        broker took the subscriptions: its answer would be lost (CL-2).
+        """
         agent_filter = self.default_agent if self.default_agent != "*" else "+"
-
-        await self._client.subscribe(f"{self.domain}/{agent_filter}/__agentInfo__")
         info_topic = "__classInfo__" if self.requires_schema else "__classInfoConcise__"
-        await self._client.subscribe(f"{self.domain}/{agent_filter}/+/{info_topic}")
-
-        await self._client.subscribe(f"{self.vrpc_client_id}/#")
+        topics = [
+            f"{self.domain}/{agent_filter}/__agentInfo__",
+            f"{self.domain}/{agent_filter}/+/{info_topic}",
+            f"{self.vrpc_client_id}/#",
+        ]
+        await self._client.subscribe([(topic, self.qos) for topic in topics])
+        logger.info("Client connected successfully.")
+        self._is_connected = True
+        self._connected.set()
         self.emit("connect")
+
+    async def _say_goodbye(self):
+        with suppress(Exception):
+            await asyncio.wait_for(
+                self._client.publish(
+                    f"{self.vrpc_client_id}{_CLIENT_INFO}",
+                    json.dumps({"status": "offline"}),
+                    qos=self.qos,
+                ),
+                2,
+            )
+
+    # --- Messages ---
 
     async def _handle_message(self, message: aiomqtt.Message):
         """Handles and routes all incoming MQTT messages."""
         topic = message.topic.value
         logger.debug(f"Client received message on topic: {topic}")
         try:
-            payload = json.loads(message.payload)
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            logger.warning(f"Could not decode message on topic: {topic}")
-            return
+            if not message.payload:
+                # an agent cleared what the broker retained of it (AG-5)
+                self._handle_cleared(topic)
+                return
+            try:
+                payload = json.loads(message.payload)
+            except ValueError:
+                logger.warning(f"Could not decode message on topic: {topic}")
+                return
+            # a payload that is no JSON object is nobody's message (TR-5)
+            if isinstance(payload, dict):
+                self._handle_payload(topic, payload)
+        except Exception as e:
+            logger.error(
+                f"Failed to handle message on topic {topic}: {e}", exc_info=True
+            )
 
+    def _handle_payload(self, topic, payload):
         # Handle messages addressed directly to this client (RPC responses and callbacks)
-        if topic.startswith(self.vrpc_client_id):
-            if topic == self.vrpc_client_id:
-                call_id = payload.get("i")
-                if call_id in self._pending_calls:
-                    future = self._pending_calls.pop(call_id)
-                    if "e" in payload and payload["e"]:
-                        future.set_exception(
-                            RuntimeError(
-                                payload["e"].get("message", "Unknown remote error")
-                            )
-                        )
-                    else:
-                        result = payload.get("r")
-                        if isinstance(result, str) and result.startswith("__p__"):
-                            self._pending_calls[result] = future
-                        else:
-                            future.set_result(result)
-                elif call_id in self._pending_callbacks:
-                    # Execute one-time remote function callback (__f__)
-                    callback = self._pending_callbacks.pop(call_id)
-                    callback(*payload.get("a", []))
-            else:
-                # Execute continuous event stream callback (__e__)
-                event_id = f"__e__{topic}"
-                if event_id in self._event_listeners:
-                    for callback in self._event_listeners[event_id]["listeners"]:
-                        callback(*payload.get("a", []))
+        if topic == self.vrpc_client_id:
+            call_id = payload.get("i")
+            # an id may be any JSON value, not each of them can be looked up
+            if not isinstance(call_id, (str, int, float)):
+                return
+            if call_id in self._pending_calls:
+                future = self._pending_calls.pop(call_id)
+                if future.done():
+                    return
+                error = payload.get("e")
+                if error is not None:
+                    # agents of other languages and older ones send a plain
+                    # string for an error (MSG-7)
+                    text = error.get("message") if isinstance(error, dict) else error
+                    future.set_exception(RuntimeError(text or "Unknown remote error"))
+                    return
+                result = payload.get("r")
+                if isinstance(result, str) and result.startswith("__p__"):
+                    # pending until the message with that id (CALL-7)
+                    self._pending_calls[result] = future
+                else:
+                    future.set_result(result)
+            elif call_id in self._pending_callbacks:
+                # Execute one-time remote function callback (__f__)
+                callback = self._pending_callbacks.pop(call_id)
+                self._call_back(callback, payload)
+            return
+        if topic.startswith(f"{self.vrpc_client_id}/"):
+            # Execute continuous event stream callback (__e__)
+            event_id = f"__e__{topic}"
+            if event_id in self._event_listeners:
+                for callback in list(self._event_listeners[event_id]["listeners"]):
+                    self._call_back(callback, payload)
             return
 
         tokens = topic.split("/")
@@ -272,19 +387,34 @@ class VrpcClient(EventEmitter):
             old_instances = set(old_info.get("instances", []))
             added = list(new_instances - old_instances)
             removed = list(old_instances - new_instances)
+            where = {"domain": domain, "agent": agent, "className": class_name}
             if added:
-                self.emit(
-                    "instanceNew",
-                    added,
-                    {"domain": domain, "agent": agent, "className": class_name},
-                )
+                self.emit("instanceNew", added, where)
             if removed:
-                self.emit(
-                    "instanceGone",
-                    removed,
-                    {"domain": domain, "agent": agent, "className": class_name},
-                )
+                self.emit("instanceGone", removed, where)
             self.emit("class", {"domain": domain, "agent": agent, **payload})
+
+    def _handle_cleared(self, topic):
+        """Forgets what an agent cleared: itself, or a class it no longer offers"""
+        tokens = topic.split("/")
+        if len(tokens) == 3 and tokens[2] == "__agentInfo__":
+            self._agents.pop(tokens[1], None)
+        elif len(tokens) == 4 and tokens[3].startswith("__classInfo"):
+            domain, agent, class_name, _ = tokens
+            if agent not in self._agents:
+                return
+            old_info = self._agents[agent]["classes"].pop(class_name, {})
+            if old_info.get("instances"):
+                where = {"domain": domain, "agent": agent, "className": class_name}
+                self.emit("instanceGone", list(old_info["instances"]), where)
+
+    def _call_back(self, callback, payload):
+        """Calls a function of the client's user, whose errors are not the client's"""
+        args = payload.get("a", [])
+        try:
+            callback(*(args if isinstance(args, list) else []))
+        except Exception as e:
+            logger.error(f"A callback raised: {e}", exc_info=True)
 
     def get_client_id(self):
         return self.vrpc_client_id
@@ -333,26 +463,6 @@ class VrpcClient(EventEmitter):
             agent, class_name, function_name, args
         )
 
-    async def end(self):
-        """Publishes offline status and cancels the background message loop."""
-        if self._client:
-            try:
-                # FIX: Explicitly publish offline status for a graceful shutdown
-                await self._client.publish(
-                    f"{self.vrpc_client_id}/__clientInfo__",
-                    json.dumps({"status": "offline"}),
-                    qos=self.qos,
-                    retain=True,
-                )
-            except aiomqtt.MqttError as e:
-                logger.warning(f"Could not publish offline status: {e}")
-
-        if self._background_task:
-            self._background_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await self._background_task
-        self.emit("end")
-
     def get_system_information(self) -> dict:
         return dict(self._agents)
 
@@ -390,17 +500,24 @@ class VrpcClient(EventEmitter):
             agent, class_name, "__static__", function_name, args
         )
         topic = f"{self.domain}/{agent}/{class_name}/__static__/{function_name}"
-        return await self._execute_remote_call(topic, {"a": wrapped_args})
+        return await self._execute_remote_call(
+            topic, {"c": class_name, "f": function_name, "a": wrapped_args}
+        )
 
-    async def _call_remote_method(self, agent, instance, function_name, args):
-        _, class_name = await self._find_instance_info(instance, agent=agent)
+    async def _call_remote_method(
+        self, agent, class_name, instance, function_name, args
+    ):
         wrapped_args = await self._wrap_arguments(
             agent, class_name, instance, function_name, args
         )
         topic = f"{self.domain}/{agent}/{class_name}/{instance}/{function_name}"
-        return await self._execute_remote_call(topic, {"a": wrapped_args})
+        return await self._execute_remote_call(
+            topic, {"c": instance, "f": function_name, "a": wrapped_args}
+        )
 
     async def _execute_remote_call(self, topic, json_obj):
+        if not self._is_connected:
+            raise RuntimeError("Client is not connected")
         self._invoke_id += 1
         call_id = f"{self._instance}-{self.get_client_id()}-{self._invoke_id}"
         payload = {
@@ -409,23 +526,34 @@ class VrpcClient(EventEmitter):
             "s": self.vrpc_client_id,
             "v": VRPC_PROTOCOL_VERSION,
         }
-        future = asyncio.get_event_loop().create_future()
+        future = asyncio.get_running_loop().create_future()
         self._pending_calls[call_id] = future
         await self._client.publish(topic, json.dumps(payload), qos=self.qos)
         try:
             return await asyncio.wait_for(future, self.timeout)
         except asyncio.TimeoutError:
-            self._pending_calls.pop(call_id, None)
-            raise TimeoutError(f"Call to topic {topic} timed out (> {self.timeout}s)")
+            for key in [k for k, v in self._pending_calls.items() if v is future]:
+                del self._pending_calls[key]
+            raise TimeoutError(
+                f"Call to topic {topic} timed out (> {self.timeout}s)"
+            ) from None
 
     async def _wrap_arguments(self, agent, class_name, instance, function_name, args):
         wrapped = []
+        # the functions of an event emitter, as Node.js names them and as
+        # pyee does, and what begins like one of them
         is_continuous_emitter = function_name in (
             "on",
             "addListener",
+            "add_listener",
             "vrpcOn",
         ) or function_name.startswith("on")
-        is_continuous_remover = function_name in ("off", "removeListener", "vrpcOff")
+        is_continuous_remover = function_name in (
+            "off",
+            "removeListener",
+            "remove_listener",
+            "vrpcOff",
+        )
 
         for i, arg in enumerate(args):
             if callable(arg):

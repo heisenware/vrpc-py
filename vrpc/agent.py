@@ -8,21 +8,41 @@ import os
 import platform
 from argparse import ArgumentParser
 from collections import defaultdict
+from contextlib import suppress
 
 import aiomqtt
+from nanoid import generate as nanoid
 from pyee.asyncio import AsyncIOEventEmitter as EventEmitter
 
+from ._mqtt import (
+    KEEPALIVE,
+    RECONNECT_PERIOD,
+    connection_options,
+    is_refusal,
+    next_delay,
+)
 from .adapter import VrpcAdapter
 
 logger = logging.getLogger(__name__)
 
 VRPC_PROTOCOL_VERSION = 3
 
+_CLIENT_INFO = "/__clientInfo__"
+
 
 class VrpcAgent(EventEmitter):
     """
     Agent capable of making existing code available for remote control.
     This class mirrors the logic and capabilities of VrpcAgent.js.
+
+    Events:
+      connect: the agent serves: it is connected, the broker took its
+        subscriptions, and it announced itself
+      offline: the broker could not be reached, or the connection is lost
+      reconnect: the agent tries its broker again
+      error (exception): the broker refused the agent
+      clientGone (connection id): a connection left that held something
+      end: the agent was ended
     """
 
     def __init__(
@@ -50,13 +70,22 @@ class VrpcAgent(EventEmitter):
 
         self._validate_domain(self.domain)
         self._validate_agent(self.agent)
+        self._connection = connection_options(broker)
 
         self.mqtt_client_id = mqtt_client_id or self._generate_mqtt_client_id()
         self.base_topic = f"{self.domain}/{self.agent}"
 
         self._client = None
+        self._loop = None
+        # The task that keeps the connection, and those that send something
+        self._runner = None
+        self._tasks = set()
+        self._is_ending = False
+        self._unregister = False
         self._isolated_instances = defaultdict(set)
         self._shared_instances = defaultdict(set)
+        # The connections whose presence the agent subscribes (AG-10)
+        self._watched = set()
 
         VrpcAdapter.on_callback(self._handle_vrpc_callback)
         self.on("error", lambda err: logger.debug(f"Agent error: {err}"))
@@ -89,9 +118,16 @@ class VrpcAgent(EventEmitter):
         )
         parser.add_argument(
             "--best-effort",
-            help="Sets MQTT QoS to 0 for improved performance.",
+            dest="best_effort",
+            help="Sends messages with MQTT QoS 0, which is the default.",
             action="store_true",
-            default=defaults.get("best_effort", False),
+            default=defaults.get("best_effort", True),
+        )
+        parser.add_argument(
+            "--no-best-effort",
+            dest="best_effort",
+            help="Sends messages with MQTT QoS 1.",
+            action="store_false",
         )
         parser.add_argument(
             "-v",
@@ -103,65 +139,40 @@ class VrpcAgent(EventEmitter):
         return VrpcAgent(**vars(args))
 
     async def serve(self):
-        """Connects the agent to the broker and starts serving."""
-        will = aiomqtt.Will(
-            topic=f"{self.base_topic}/__agentInfo__",
-            payload=self._create_agent_info_payload(status="offline"),
-            qos=self.qos,
-            retain=True,
-        )
+        """
+        Connects the agent to the broker and serves until end() is called. A
+        broker that is not there, or goes away, is tried again and again:
+        the 'connect' event tells when the agent serves.
+        """
+        if self._runner and not self._runner.done():
+            raise RuntimeError("The agent serves already")
+        self._is_ending = False
+        self._loop = asyncio.get_running_loop()
+        self._runner = asyncio.ensure_future(self._run())
         try:
-            async with aiomqtt.Client(
-                hostname=self.broker.split("://")[1].split(":")[0],
-                port=int(self.broker.split(":")[-1]),
-                username=self.username,
-                password=self.password,
-                identifier=self.mqtt_client_id,
-                will=will,
-                tls_params=aiomqtt.TLSParameters() if "mqtts" in self.broker else None,
-            ) as client:
-                self._client = client
-                await self._handle_connect()
-                logger.info(
-                    f"Agent '{self.agent}' connected and listening for messages."
-                )
-                async for message in client.messages:
-                    await self._handle_message(message)
-        except aiomqtt.MqttError as error:
-            logger.error(f"MQTT Connection Error: '{error}'.")
-            raise
+            await self._runner
         except asyncio.CancelledError:
-            logger.info("Agent serve task cancelled.")
+            # end() stopped the agent. Whoever cancels serve() itself gets
+            # that back, after the agent said that it is offline.
+            if not self._is_ending:
+                raise
 
     async def end(self, unregister: bool = False):
-        """Stops the agent and disconnects from the broker."""
-        if not self._client:
-            self.emit("end")
-            return
-        agent_info_topic = f"{self.base_topic}/__agentInfo__"
-        await self._client.publish(
-            agent_info_topic,
-            payload=self._create_agent_info_payload(status="offline"),
-            qos=self.qos,
-            retain=True,
-        )
-        if unregister:
-            await self._client.publish(
-                agent_info_topic, payload="", qos=self.qos, retain=True
-            )
-            for class_name in VrpcAdapter.get_available_classes():
-                await self._client.publish(
-                    f"{self.base_topic}/{class_name}/__classInfo__",
-                    payload="",
-                    qos=self.qos,
-                    retain=True,
-                )
-                await self._client.publish(
-                    f"{self.base_topic}/{class_name}/__classInfoConcise__",
-                    payload="",
-                    qos=self.qos,
-                    retain=True,
-                )
+        """
+        Stops the agent: from the call on it executes no request that
+        arrives, then announces itself offline and disconnects. serve()
+        returns.
+
+        :param unregister: clears what the broker retains of the agent as well
+        """
+        self._is_ending = True
+        self._unregister = unregister
+        runner = self._runner
+        if runner and not runner.done():
+            runner.cancel()
+            if runner is not asyncio.current_task():
+                with suppress(asyncio.CancelledError):
+                    await runner
         self.emit("end")
 
     def create(
@@ -172,180 +183,276 @@ class VrpcAgent(EventEmitter):
         is_isolated: bool = False,
     ):
         """Creates a new instance locally and notifies clients."""
+        instance = instance or nanoid(size=8)
         obj = VrpcAdapter.create(
             class_name=class_name, instance=instance, args=args, is_isolated=is_isolated
         )
         if self._client:
-            asyncio.create_task(self._publish_class_info(class_name))
-            asyncio.create_task(self._publish_class_info_concise(class_name))
+            self._spawn(self._announce_instance(class_name, instance, is_isolated))
         return obj
 
+    # --- Connection ---
+
+    async def _run(self):
+        """Keeps a connection to the broker and serves on it, until cancelled"""
+        delay = RECONNECT_PERIOD
+        while True:
+            try:
+                async with self._connect() as client:
+                    self._client = client
+                    try:
+                        await self._handle_connect()
+                        delay = RECONNECT_PERIOD
+                        async for message in client.messages:
+                            await self._handle_message(message)
+                    except asyncio.CancelledError:
+                        # The agent ends, or its program does. A broker sends
+                        # a will only for a connection that broke, so the
+                        # agent says itself that it is offline (AG-4).
+                        await self._say_goodbye()
+                        raise
+            except aiomqtt.MqttError as error:
+                logger.warning(f"No connection to {self.broker}: {error}")
+                if is_refusal(error):
+                    self.emit("error", error)
+                delay = next_delay(delay, error)
+                self.emit("offline")
+            finally:
+                self._client = None
+            await asyncio.sleep(delay)
+            self.emit("reconnect")
+
+    def _connect(self):
+        username, password = self.username, self.password
+        if self.token:
+            # as vrpc-js does: a token is the password of the agent
+            username, password = self.base_topic, self.token
+        return aiomqtt.Client(
+            **self._connection,
+            username=username,
+            password=password,
+            identifier=self.mqtt_client_id,
+            keepalive=KEEPALIVE,
+            will=aiomqtt.Will(
+                topic=f"{self.base_topic}/__agentInfo__",
+                payload=self._create_agent_info_payload(status="offline"),
+                qos=self.qos,
+                retain=True,
+            ),
+        )
+
     async def _handle_connect(self):
-        """Callback on successful connection to the MQTT broker."""
-        self.emit("connect")
+        """
+        Serves first, announces second: a client acts on the announcement at
+        once, and a request to a topic the broker has not taken yet is lost
+        (protocol, AG-1). Every connection subscribes afresh (TR-2).
+        """
         topics = self._generate_topics()
-        for topic in topics:
-            await self._client.subscribe(topic, qos=self.qos)
-        for class_name in VrpcAdapter.get_available_classes():
-            for instance_name in VrpcAdapter.get_available_instances(class_name):
-                await self._subscribe_to_instance_methods(class_name, instance_name)
+        topics += [f"{client_id}{_CLIENT_INFO}" for client_id in self._watched]
+        if topics:
+            await self._client.subscribe([(topic, self.qos) for topic in topics])
         await self._publish_agent_info()
         for class_name in VrpcAdapter.get_available_classes():
-            await self._publish_class_info(class_name)
-            await self._publish_class_info_concise(class_name)
+            await self._publish_class_infos(class_name)
+        logger.info(f"Agent '{self.agent}' connected and listening for messages.")
+        self.emit("connect")
+
+    async def _say_goodbye(self):
+        with suppress(Exception):
+            await asyncio.wait_for(self._publish_goodbye(), 2)
+
+    async def _publish_goodbye(self):
+        info = f"{self.base_topic}/__agentInfo__"
+        await self._client.publish(
+            info,
+            self._create_agent_info_payload(status="offline"),
+            qos=self.qos,
+            retain=True,
+        )
+        if not self._unregister:
+            return
+        # empty retained messages clear what the broker keeps (AG-5)
+        topics = [info]
+        for class_name in VrpcAdapter.get_available_classes():
+            topics.append(f"{self.base_topic}/{class_name}/__classInfo__")
+            topics.append(f"{self.base_topic}/{class_name}/__classInfoConcise__")
+        for topic in topics:
+            await self._client.publish(topic, payload="", qos=self.qos, retain=True)
+
+    # --- Requests ---
 
     async def _handle_message(self, message: aiomqtt.Message):
         """Callback for incoming MQTT messages."""
         topic = message.topic.value
         logger.debug(f"Agent received message on topic: {topic}")
         try:
-            json_str = message.payload.decode("utf-8")
-            if not json_str:
-                return
-            json_obj = json.loads(json_str)
-            tokens = topic.split("/")
-
-            if len(tokens) >= 4 and tokens[3] == "__clientInfo__":
-                await self._handle_client_info_message(topic, json_obj)
-                return
-
-            _, _, class_name, instance, method = tokens
-            json_obj["c"] = class_name if instance == "__static__" else instance
-            json_obj["f"] = method
-            must_track = VrpcAdapter._call(json_obj)
-
-            # If a listener was added, ensure we are tracking the client's lifecycle
-            if must_track:
-                client_id = json_obj.get("s")
-                if client_id:
-                    # In aiomqtt, subscribe is an async operation, so we schedule it
-                    asyncio.create_task(
-                        self._client.subscribe(
-                            f"{client_id}/__clientInfo__", qos=self.qos
-                        )
-                    )
-
-            # Use the mutated object for the rest of the flow
-            result_obj = json_obj
-            result_json_str = json.dumps(result_obj)
-
-            is_promise = isinstance(result_obj.get("r"), str) and result_obj[
-                "r"
-            ].startswith("__p__")
-            if not is_promise:
-                reply_topic = result_obj.get("s")
-                if reply_topic:
-                    await self._client.publish(
-                        reply_topic, result_json_str, qos=self.qos
-                    )
-
-            if method == "__createIsolated__":
-                instance_name = result_obj.get("r")
-                client_id = result_obj.get("s")
-                if instance_name and client_id:
-                    await self._subscribe_to_instance_methods(class_name, instance_name)
-                    await self._register_isolated_instance(instance_name, client_id)
-            elif method == "__createShared__":
-                instance_name = result_obj.get("r")
-                client_id = result_obj.get("s")
-                if instance_name and client_id:
-                    await self._subscribe_to_instance_methods(class_name, instance_name)
-                    await self._register_shared_instance(instance_name, client_id)
-                    await self._publish_class_info(class_name)
-                    await self._publish_class_info_concise(class_name)
-            elif method == "__delete__":
-                instance_name = json_obj.get("a", [None])[0]
-                if instance_name:
-                    await self._unsubscribe_from_instance_methods(
-                        class_name, instance_name
-                    )
-                    await self._publish_class_info(class_name)
-                    await self._publish_class_info_concise(class_name)
-
+            payload = json.loads(message.payload)
+        except ValueError:
+            return
+        # a payload that is no JSON object is nobody's message (TR-5)
+        if not isinstance(payload, dict):
+            return
+        tokens = topic.split("/")
+        try:
+            if len(tokens) == 4 and topic.endswith(_CLIENT_INFO):
+                await self._handle_client_info_message(topic, payload)
+            elif len(tokens) == 5:
+                await self._handle_request(tokens, payload)
+        except aiomqtt.MqttError:
+            raise
         except Exception as e:
             logger.error(
                 f"Failed to handle message on topic {topic}: {e}", exc_info=True
             )
 
+    async def _handle_request(self, tokens, json_obj):
+        _, _, class_name, instance, method = tokens
+        # the topic says what is called, not the payload (MSG-1)
+        json_obj["c"] = class_name if instance == "__static__" else instance
+        json_obj["f"] = method
+        sender = json_obj.get("s")
+        sender = sender if isinstance(sender, str) and sender else None
+        is_create = method in ("__createShared__", "__createIsolated__")
+        # the instance a create or a delete names, and what it was before
+        args = json_obj.get("a")
+        name = args[0] if isinstance(args, list) and args else None
+        known = VrpcAdapter._instances.get(name) if isinstance(name, str) else None
+
+        must_track = VrpcAdapter._call(json_obj)
+        is_done = "e" not in json_obj
+
+        if must_track and sender:
+            await self._watch(sender)
+        if is_create and is_done:
+            # the instance takes requests before its creator learns of it,
+            # who calls it at once (INST-5)
+            await self._client.subscribe(
+                self._instance_topic(class_name, name), qos=self.qos
+            )
+            if sender and not known:
+                await self._watch(sender)
+                is_isolated = VrpcAdapter._instances[name]["is_isolated"]
+                owned = self._isolated_instances if is_isolated else self._shared_instances
+                owned[sender].add(name)
+        is_deleted = method == "__delete__" and json_obj.get("r") is True
+        if is_deleted:
+            class_name = known["class_name"]
+            await self._forget_instance(class_name, name)
+
+        if sender:
+            await self._client.publish(
+                sender, VrpcAdapter._encode(json_obj), qos=self.qos
+            )
+        if is_done and (method == "__createShared__" or is_deleted):
+            await self._publish_class_infos(class_name)
+
     async def _handle_client_info_message(self, topic, json_obj):
         """Handles a client's status message (e.g., going offline)."""
-        if json_obj.get("status") == "offline":
-            client_id = topic.rpartition("/")[0]
-            logger.info(f"Client '{client_id}' went offline, cleaning up resources.")
-            if client_id in self._isolated_instances:
-                for instance_id in self._isolated_instances[client_id]:
-                    VrpcAdapter.delete(instance_id)
-                del self._isolated_instances[client_id]
+        client_id = topic[: -len(_CLIENT_INFO)]
+        if json_obj.get("status") != "offline" or client_id not in self._watched:
+            return
+        logger.info(f"Client '{client_id}' went offline, cleaning up resources.")
+        # what the connection held goes with it (AG-11)
+        VrpcAdapter._unregister_client(client_id)
+        for name in self._isolated_instances.pop(client_id, ()):
+            known = VrpcAdapter._instances.get(name)
+            if known and VrpcAdapter.delete(name):
+                await self._forget_instance(known["class_name"], name)
+        self._shared_instances.pop(client_id, None)
+        self._watched.discard(client_id)
+        await self._client.unsubscribe(topic)
+        self.emit("clientGone", client_id)
 
-            # FIX: Also clean up shared instance tracking
-            if client_id in self._shared_instances:
-                del self._shared_instances[client_id]
+    async def _watch(self, client_id):
+        """Subscribes the presence of a connection that holds something here"""
+        if client_id in self._watched:
+            return
+        await self._client.subscribe(f"{client_id}{_CLIENT_INFO}", qos=self.qos)
+        self._watched.add(client_id)
+        logger.info(f"Tracking lifetime of client: {client_id}")
 
-            await self._client.unsubscribe(topic)
-            self.emit("clientGone", client_id)
+    async def _forget_instance(self, class_name, name):
+        """No request reaches an instance that is gone (INST-6)"""
+        for owned in (self._isolated_instances, self._shared_instances):
+            for names in owned.values():
+                names.discard(name)
+        await self._client.unsubscribe(self._instance_topic(class_name, name))
 
-    async def _register_isolated_instance(self, instance_id, client_id):
-        """Tracks an isolated instance and the client who created it."""
-        if not self._isolated_instances.get(
-            client_id
-        ) and not self._shared_instances.get(client_id):
-            subscription_topic = f"{client_id}/__clientInfo__"
-            await self._client.subscribe(subscription_topic, qos=self.qos)
-            logger.info(f"Tracking lifetime of client: {client_id}")
-        self._isolated_instances[client_id].add(instance_id)
-
-    async def _register_shared_instance(self, instance_id, client_id):
-        """Tracks a shared instance and the client who created it."""
-        if not self._isolated_instances.get(
-            client_id
-        ) and not self._shared_instances.get(client_id):
-            subscription_topic = f"{client_id}/__clientInfo__"
-            await self._client.subscribe(subscription_topic, qos=self.qos)
-            logger.info(f"Tracking lifetime of client: {client_id}")
-        self._shared_instances[client_id].add(instance_id)
+    async def _announce_instance(self, class_name, name, is_isolated):
+        """An instance the program made itself is served as any other"""
+        await self._client.subscribe(
+            self._instance_topic(class_name, name), qos=self.qos
+        )
+        if not is_isolated:
+            await self._publish_class_infos(class_name)
 
     def _handle_vrpc_callback(self, data: dict):
-        """Callback from VrpcAdapter to send results back to the caller."""
+        """
+        Sends what the adapter hands on: the result of a promise, what a
+        callback or a listener was called with. Code that runs in a thread of
+        its own may call them as well.
+        """
         topic = data.get("s")
         if not topic:
             topic = data.get("i")
-            if not topic or not topic.startswith("__e__"):
+            if not isinstance(topic, str) or not topic.startswith("__e__"):
                 return
             topic = topic[5:]
+        message = {key: data[key] for key in ("a", "r", "e", "i") if key in data}
+        try:
+            payload = json.dumps(message, allow_nan=False)
+        except (TypeError, ValueError) as e:
+            if "a" in message:
+                logger.error(
+                    f"The arguments of a call to {topic} cannot be encoded as"
+                    f" JSON, it is not sent: {e}"
+                )
+                return
+            error = {"message": f"The result cannot be encoded as JSON: {e}"}
+            payload = json.dumps({"i": message.get("i"), "e": error})
 
-        payload = json.dumps(
-            {k: v for k, v in data.items() if k in ("a", "r", "e", "i", "v")}
-        )
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if not self._loop or self._loop.is_closed():
+            return
+        if running is self._loop:
+            self._spawn(self._publish(topic, payload))
+        else:
+            self._loop.call_soon_threadsafe(
+                lambda: self._spawn(self._publish(topic, payload))
+            )
 
-        if self._client:
-            asyncio.create_task(self._client.publish(topic, payload, qos=self.qos))
+    async def _publish(self, topic, payload):
+        if not self._client:
+            return
+        try:
+            await self._client.publish(topic, payload, qos=self.qos)
+        except (aiomqtt.MqttError, ValueError) as e:
+            logger.warning(f"Could not send to {topic}: {e}")
+
+    def _spawn(self, coroutine):
+        """Runs something next to the requests: a loop does not keep its tasks"""
+        task = asyncio.ensure_future(coroutine)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    # --- Topics and announcements ---
 
     def _generate_topics(self):
-        """Generates a list of topics for all static functions."""
+        """The topics of all requests the agent takes (AG-2)."""
         topics = []
         for class_name in VrpcAdapter.get_available_classes():
             entry = VrpcAdapter._function_registry.get(class_name, {})
             for func in entry.get("static_functions", []):
                 topics.append(f"{self.base_topic}/{class_name}/__static__/{func}")
-            topics.append(
-                f"{self.base_topic}/{class_name}/__static__/__createIsolated__"
-            )
-            topics.append(f"{self.base_topic}/{class_name}/__static__/__createShared__")
-            topics.append(f"{self.base_topic}/{class_name}/__static__/__delete__")
-            topics.append(f"{self.base_topic}/{class_name}/__static__/__callAll__")
+        for name, known in VrpcAdapter._instances.items():
+            topics.append(self._instance_topic(known["class_name"], name))
         return topics
 
-    async def _subscribe_to_instance_methods(self, class_name, instance_name):
-        """Subscribes to all public methods of a new class instance."""
-        await self._client.subscribe(
-            f"{self.base_topic}/{class_name}/{instance_name}/+", qos=self.qos
-        )
-
-    async def _unsubscribe_from_instance_methods(self, class_name, instance_name):
-        """Unsubscribes from an instance's methods upon deletion."""
-        await self._client.unsubscribe(
-            f"{self.base_topic}/{class_name}/{instance_name}/+"
-        )
+    def _instance_topic(self, class_name, instance_name):
+        return f"{self.base_topic}/{class_name}/{instance_name}/+"
 
     async def _publish_agent_info(self):
         """Publishes the agent's online status and metadata."""
@@ -354,46 +461,25 @@ class VrpcAgent(EventEmitter):
             f"{self.base_topic}/__agentInfo__", payload, qos=self.qos, retain=True
         )
 
-    async def _publish_class_info(self, class_name):
-        """Publishes the full information about a registered class."""
-        payload = {
+    async def _publish_class_infos(self, class_name):
+        """Publishes what a class offers, with its meta data and without (AG-7)."""
+        entry = VrpcAdapter._function_registry.get(class_name, {})
+        concise = {
             "className": class_name,
             "instances": VrpcAdapter.get_available_instances(class_name),
-            "memberFunctions": VrpcAdapter._function_registry.get(class_name, {}).get(
-                "member_functions", []
-            ),
-            "staticFunctions": VrpcAdapter._function_registry.get(class_name, {}).get(
-                "static_functions", []
-            ),
-            "meta": VrpcAdapter.get_meta_data(class_name),
+            "memberFunctions": entry.get("member_functions", []),
+            "staticFunctions": entry.get("static_functions", []),
             "v": VRPC_PROTOCOL_VERSION,
         }
-        await self._client.publish(
-            f"{self.base_topic}/{class_name}/__classInfo__",
-            json.dumps(payload),
-            qos=self.qos,
-            retain=True,
-        )
-
-    async def _publish_class_info_concise(self, class_name):
-        """Publishes concise information about a registered class."""
-        payload = {
-            "className": class_name,
-            "instances": VrpcAdapter.get_available_instances(class_name),
-            "memberFunctions": VrpcAdapter._function_registry.get(class_name, {}).get(
-                "member_functions", []
-            ),
-            "staticFunctions": VrpcAdapter._function_registry.get(class_name, {}).get(
-                "static_functions", []
-            ),
-            "v": VRPC_PROTOCOL_VERSION,
-        }
-        await self._client.publish(
-            f"{self.base_topic}/{class_name}/__classInfoConcise__",
-            json.dumps(payload),
-            qos=self.qos,
-            retain=True,
-        )
+        full = {**concise, "meta": VrpcAdapter.get_meta_data(class_name)}
+        full["v"] = full.pop("v")
+        for level, payload in (("__classInfo__", full), ("__classInfoConcise__", concise)):
+            await self._client.publish(
+                f"{self.base_topic}/{class_name}/{level}",
+                json.dumps(payload),
+                qos=self.qos,
+                retain=True,
+            )
 
     def _create_agent_info_payload(self, status: str) -> str:
         """Creates the JSON payload for the __agentInfo__ topic."""

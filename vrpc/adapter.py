@@ -1,6 +1,7 @@
 # vrpc/adapter.py
 
 import asyncio
+import concurrent.futures
 import importlib.util
 import inspect
 import json
@@ -11,6 +12,37 @@ from pathlib import Path
 from docstring_parser import parse
 from nanoid import generate as nanoid
 from pyee.asyncio import AsyncIOEventEmitter
+
+logger = logging.getLogger(__name__)
+
+# What every class offers besides its own static functions (protocol, 5.2)
+_RESERVED = ["__createIsolated__", "__createShared__", "__callAll__", "__delete__"]
+
+# The functions of an event emitter, as Node.js names them and as pyee does
+_ADDERS = {"on", "addListener", "add_listener"}
+_REMOVERS = {"off", "removeListener", "remove_listener"}
+_REMOVE_ALL = {"removeAllListeners", "remove_all_listeners"}
+
+
+class _Listener:
+    """
+    What a function gets in place of a subscription id. It hands on what it
+    is called with until it is released, and is silent from then on, whatever
+    the code that still holds it does (protocol, EV-9).
+    """
+
+    def __init__(self, adapter, event_id, instance_id, is_call_all):
+        self._adapter = adapter
+        self._event_id = event_id
+        self._instance_id = instance_id
+        self._is_call_all = is_call_all
+        self.is_released = False
+
+    def __call__(self, *args):
+        if self.is_released:
+            return
+        a = [self._instance_id, *args] if self._is_call_all else list(args)
+        self._adapter._send({"a": a, "i": self._event_id})
 
 
 class VrpcAdapter:
@@ -25,6 +57,10 @@ class VrpcAdapter:
     _emitter = AsyncIOEventEmitter()
     _callback = None
     _correlation_id = 0
+    # Tells the promises of this process from those of every other (CALL-6)
+    _process_id = nanoid(size=8)
+    # The tasks that wait for promises: a loop does not keep them by itself
+    _pending = set()
     _listeners = {}
     _must_track_client = False
     # Functions that should not be exposed via RPC
@@ -72,7 +108,7 @@ class VrpcAdapter:
                     module = importlib.util.module_from_spec(spec)
                     spec.loader.exec_module(module)
                 except Exception as e:
-                    logging.warning(f"Failed to auto-register from {file_path}: {e}")
+                    logger.warning(f"Failed to auto-register from {file_path}: {e}")
 
     @classmethod
     def register(cls, code, only_public=True, with_new=True, schema=None, meta=None):
@@ -107,9 +143,7 @@ class VrpcAdapter:
 
     @classmethod
     def register_instance(cls, obj, class_name, instance, only_public=True, meta=None):
-        member_functions = cls._extract_member_functions(obj.__class__)
-        if only_public:
-            member_functions = [m for m in member_functions if not m.startswith("_")]
+        member_functions, _ = cls._extract_functions(obj.__class__, only_public)
 
         if class_name not in cls._function_registry:
             cls._function_registry[class_name] = {
@@ -129,18 +163,13 @@ class VrpcAdapter:
 
     @classmethod
     def create(cls, class_name, instance=None, args=None, is_isolated=False):
+        """
+        Creates an instance and returns it. One that exists under the name is
+        returned as it is: nothing is constructed (protocol, INST-4).
+        """
         instance = instance or nanoid(size=8)
-        args = args or []
-        json_obj = {"c": class_name, "a": [instance, *args]}
-
-        if is_isolated:
-            created_instance = cls._handle_create_isolated(json_obj)
-        else:
-            created_instance = cls._handle_create_shared(json_obj)
-
-        if "e" in json_obj:
-            raise ValueError(json_obj["e"]["message"])
-        return created_instance
+        json_obj = {"c": class_name, "a": [instance, *(args or [])]}
+        return cls._handle_create(json_obj, is_isolated)
 
     @classmethod
     def delete(cls, instance):
@@ -148,7 +177,7 @@ class VrpcAdapter:
             return cls._delete(instance)
         elif isinstance(instance, object):
             for name, data in list(cls._instances.items()):
-                if data["instance"] == instance:
+                if data["instance"] is instance:
                     return cls._delete(name)
         return False
 
@@ -187,25 +216,21 @@ class VrpcAdapter:
     @classmethod
     def call(cls, json_string):
         """
-        Public entry point parsing string to object. Returns a string.
-        Note: The agent.py uses `_call` directly now to capture `must_track_client`.
+        Takes a request as a JSON string and returns the answer as one. What
+        is not there at once - a promise, a callback, an event - goes to the
+        function given to on_callback().
         """
         json_obj = json.loads(json_string)
         cls._call(json_obj)
-        return json.dumps(json_obj)
+        return cls._encode(json_obj)
 
     # --- Private Registration & Parsing Implementation ---
 
     @classmethod
     def _register_class(cls, klass, only_public, with_new, schema, declared=None):
         class_name = klass.__name__
-        static_functions = cls._extract_static_functions(klass)
-        if only_public:
-            static_functions = [f for f in static_functions if not f.startswith("_")]
-
-        member_functions = cls._extract_member_functions(klass)
-        if only_public:
-            member_functions = [m for m in member_functions if not m.startswith("_")]
+        member_functions, static_functions = cls._extract_functions(klass, only_public)
+        static_functions += _RESERVED
 
         meta = cls._compose_meta(
             cls._parse_docstrings(klass), declared, static_functions + member_functions
@@ -223,61 +248,64 @@ class VrpcAdapter:
     @classmethod
     def _parse_docstrings(cls, klass):
         meta = {}
+        empty = inspect.Parameter.empty
 
-        def get_signature_info(func):
+        def type_name(annotation, documented):
+            if annotation is empty:
+                return documented
+            return getattr(annotation, "__name__", str(annotation))
+
+        def describe(name, is_member):
+            """What the docstring and the signature say, or None without docstring"""
+            doc = cls._docstring(klass, name)
+            if not doc:
+                return None
+            parsed = parse(doc)
             try:
-                sig = inspect.signature(func)
-                info = {}
-                for param in sig.parameters.values():
-                    if param.name == "self":
-                        continue
-                    info[param.name] = {
-                        "default": param.default,
-                        "annotation": param.annotation,
-                    }
-                return info, sig.return_annotation
+                signature = inspect.signature(getattr(klass, name))
+                parameters = list(signature.parameters.values())
+                returns = signature.return_annotation
             except (ValueError, TypeError):
-                return {}, inspect.Signature.empty
-
-        def normalize_params(params, sig_info):
-            normalized = []
-            for p in params:
-                info = sig_info.get(p.arg_name, {})
-                default_val = info.get("default")
-                annotation = info.get("annotation")
-
-                is_optional = default_val is not inspect.Parameter.empty
-                type_name = getattr(annotation, "__name__", p.type_name)
-
-                normalized.append(
+                parameters, returns = [], empty
+            # the object itself is no argument of a call
+            signed = {p.name: p for p in (parameters[1:] if is_member else parameters)}
+            params = []
+            for documented in parsed.params:
+                signed_as = signed.get(documented.arg_name)
+                default = signed_as.default if signed_as else empty
+                annotation = signed_as.annotation if signed_as else empty
+                params.append(
                     {
-                        "name": p.arg_name,
-                        "optional": is_optional,
-                        "description": p.description,
-                        "type": type_name,
-                        "default": str(default_val) if is_optional else None,
+                        "name": documented.arg_name,
+                        "optional": default is not empty,
+                        "description": documented.description,
+                        "type": type_name(annotation, documented.type_name),
+                        "default": None if default is empty else str(default),
                     }
                 )
-            return normalized
+            ret = None
+            if returns is None or returns is type(None):
+                returns = empty
+            if parsed.returns or returns is not empty:
+                documented = parsed.returns.type_name if parsed.returns else None
+                description = parsed.returns.description if parsed.returns else ""
+                ret = {
+                    "description": description or "",
+                    "type": type_name(returns, documented),
+                }
+            description = parsed.short_description or parsed.long_description
+            entry = {"description": description, "params": params, "ret": ret}
+            # a `:nosideeffects:` field, JSDoc's @nosideeffects:
+            # calling the function changes nothing another caller,
+            # a device or storage could observe (protocol, 16.3)
+            if any(m.args and m.args[0] == "nosideeffects" for m in parsed.meta):
+                entry["nosideeffects"] = True
+            return entry
 
-        def normalize_return(returns, return_annotation):
-            type_name = getattr(return_annotation, "__name__", None)
-            if not type_name and returns:
-                type_name = returns.type_name
-            if not type_name:
-                return None
-            return {
-                "description": returns.description if returns else "",
-                "type": type_name,
-            }
-
-        constructor_doc = inspect.getdoc(klass.__init__)
-        if constructor_doc:
-            parsed = parse(constructor_doc)
-            sig_info, return_annotation = get_signature_info(klass.__init__)
-            params = normalize_params(parsed.params, sig_info)
-
-            params.insert(
+        constructor = describe("__init__", True)
+        if constructor:
+            constructor.pop("nosideeffects", None)
+            constructor["params"].insert(
                 0,
                 {
                     "name": "instanceName",
@@ -287,30 +315,31 @@ class VrpcAdapter:
                     "default": None,
                 },
             )
-            meta["__createShared__"] = {
-                "description": parsed.short_description or parsed.long_description,
-                "params": params,
-                "ret": normalize_return(parsed.returns, return_annotation),
-            }
+            meta["__createShared__"] = constructor
 
-        for name, func in inspect.getmembers(klass, predicate=inspect.isfunction):
-            if not name.startswith("_") and name != "__init__":
-                doc = inspect.getdoc(func)
-                if doc:
-                    parsed = parse(doc)
-                    sig_info, return_annotation = get_signature_info(func)
-                    meta[name] = {
-                        "description": parsed.short_description
-                        or parsed.long_description,
-                        "params": normalize_params(parsed.params, sig_info),
-                        "ret": normalize_return(parsed.returns, return_annotation),
-                    }
-                    # a `:nosideeffects:` field, JSDoc's @nosideeffects:
-                    # calling the function changes nothing another caller,
-                    # a device or storage could observe (protocol, 16.3)
-                    if any(m.args and m.args[0] == "nosideeffects" for m in parsed.meta):
-                        meta[name]["nosideeffects"] = True
+        member_functions, static_functions = cls._extract_functions(klass, True)
+        for name in member_functions + static_functions:
+            entry = describe(name, name in member_functions)
+            if entry:
+                meta[name] = entry
         return meta
+
+    @classmethod
+    def _docstring(cls, klass, name):
+        """
+        The docstring of a function, its own or that of the base it overrides.
+        What Python itself says about the functions every object has is none.
+        """
+        for base in klass.__mro__:
+            if base is object:
+                break
+            raw = base.__dict__.get(name)
+            if raw is None:
+                continue
+            function = getattr(raw, "__func__", raw)
+            if getattr(function, "__doc__", None):
+                return inspect.cleandoc(function.__doc__)
+        return None
 
     @classmethod
     def _compose_meta(cls, meta, declared, published):
@@ -332,179 +361,254 @@ class VrpcAdapter:
 
     @classmethod
     def _call(cls, json_obj):
-        """Dispatches a parsed RPC call to the appropriate handler."""
+        """
+        Executes a request and writes its result or its error into it. Returns
+        whether its sender holds something from now on that ends with it.
+        """
         cls._must_track_client = False
-        func = json_obj.get("f")
         handlers = {
-            "__createIsolated__": cls._handle_create_isolated,
-            "__createShared__": cls._handle_create_shared,
+            "__createIsolated__": partial(cls._handle_create, is_isolated=True),
+            "__createShared__": partial(cls._handle_create, is_isolated=False),
             "__delete__": cls._handle_delete,
             "__callAll__": cls._handle_call_all,
         }
-        handler = handlers.get(func, cls._handle_call)
+        handler = handlers.get(json_obj.get("f"), cls._handle_call)
         try:
+            # no arguments are none (protocol, MSG-3)
+            if not isinstance(json_obj.setdefault("a", []), list):
+                raise TypeError("The arguments of a request must be an array")
             handler(json_obj)
         except Exception as e:
-            logging.error(f"Error during RPC call: {e}", exc_info=True)
-            json_obj["e"] = {"message": str(e)}
+            logger.debug(f"A request failed: {e}", exc_info=True)
+            json_obj.pop("r", None)
+            json_obj["e"] = {"message": str(e) or type(e).__name__}
         return cls._must_track_client
 
     @classmethod
-    def _handle_create_shared(cls, json_obj):
-        try:
-            class_name = json_obj["c"]
-            instance_id, *args = json_obj["a"]
-            instance = cls._create(class_name, instance_id, *args)
-            cls._instances[instance_id] = {
-                "instance": instance,
+    def _handle_create(cls, json_obj, is_isolated):
+        class_name = json_obj["c"]
+        name = json_obj["a"][0] if json_obj["a"] else None
+        if not isinstance(name, str) or not name:
+            raise ValueError(f"Invalid instance name: {name}")
+        args = json_obj["a"][1:]
+        if name not in cls._instances:
+            cls._instances[name] = {
+                "instance": cls._create(class_name, *args),
                 "class_name": class_name,
-                "is_isolated": False,
+                "is_isolated": is_isolated,
             }
-            json_obj["r"] = instance_id
             cls._emitter.emit(
                 "create",
                 {
                     "className": class_name,
-                    "instance": instance_id,
-                    "isIsolated": False,
+                    "instance": name,
+                    "isIsolated": is_isolated,
                     "args": args,
                 },
             )
-            return instance
-        except Exception as e:
-            json_obj["e"] = {"message": str(e), "cause": None}
-
-    @classmethod
-    def _handle_create_isolated(cls, json_obj):
-        try:
-            class_name = json_obj["c"]
-            instance_id, *args = json_obj["a"]
-            instance = cls._create(class_name, instance_id, *args)
-            cls._instances[instance_id] = {
-                "instance": instance,
-                "class_name": class_name,
-                "is_isolated": True,
-            }
-            json_obj["r"] = instance_id
-            cls._emitter.emit(
-                "create",
-                {
-                    "className": class_name,
-                    "instance": instance_id,
-                    "isIsolated": True,
-                    "args": args,
-                },
-            )
-            return instance
-        except Exception as e:
-            json_obj["e"] = {"message": str(e), "cause": None}
+        json_obj["r"] = name
+        return cls._instances[name]["instance"]
 
     @classmethod
     def _handle_delete(cls, json_obj):
-        instance_name = json_obj["a"][0]
-        cls._emitter.emit(
-            "beforeDelete", {"instance": instance_name, "className": json_obj["c"]}
-        )
+        instance_name = json_obj["a"][0] if json_obj["a"] else None
+        if instance_name not in cls._instances:
+            json_obj["r"] = False
+            return
+        event = {"instance": instance_name, "className": json_obj["c"]}
+        cls._emitter.emit("beforeDelete", event)
         json_obj["r"] = cls._delete(instance_name)
-        cls._emitter.emit(
-            "delete", {"instance": instance_name, "className": json_obj["c"]}
-        )
+        cls._emitter.emit("delete", event)
 
     @classmethod
     def _handle_call(cls, json_obj):
-        if json_obj["f"] == "removeAllListeners":
-            cls._remove_all_listeners(json_obj["a"][0], json_obj["s"], json_obj["c"])
+        context_name = json_obj["c"]
+        func_name = json_obj["f"]
+        args = json_obj["a"]
+        subscriptions = [
+            arg for arg in args if isinstance(arg, str) and arg.startswith("__e__")
+        ]
+
+        # Taking listeners back is the adapter's own business: the sender's
+        # are taken, those of others stay (protocol, CALL-8, EV-15, EV-16)
+        if func_name in _REMOVE_ALL and not subscriptions:
+            cls._remove_all_listeners(
+                args[0] if args else None, json_obj.get("s"), context_name
+            )
+            json_obj["r"] = True
+            return
+        if func_name in _REMOVERS and subscriptions:
+            for event_id in subscriptions:
+                cls._withdraw(json_obj.get("s"), context_name, event_id)
             json_obj["r"] = True
             return
 
-        context_name = json_obj["c"]
-        func_name = json_obj["f"]
-        args = cls._unwrap_arguments(json_obj, func_name)
-
         if context_name in cls._function_registry:
-            entry = cls._function_registry[context_name]
-            target = entry["Klass"]
-            func = getattr(target, func_name, None)
-            if not (func and callable(func)):
-                raise AttributeError(f"Could not find static function: {func_name}")
-            result = func(*args)
+            target = cls._function_registry[context_name]["Klass"]
         elif context_name in cls._instances:
-            entry = cls._instances[context_name]
-            target = entry["instance"]
-            func = getattr(target, func_name, None)
-            if not (func and callable(func)):
-                raise AttributeError(f"Could not find member function: {func_name}")
-            result = func(*args)
+            target = cls._instances[context_name]["instance"]
         else:
             raise ValueError(f"Could not find context: {context_name}")
+        func = getattr(target, func_name, None)
+        if not callable(func):
+            raise AttributeError(f"Could not find function: {func_name}")
 
-        if inspect.isawaitable(result):
-            cls._handle_promise(json_obj, result)
-        else:
-            json_obj["r"] = result
+        unwrapped = cls._unwrap_arguments(json_obj, func_name)
+        result = func(*unwrapped)
+        # A function that hands back the listener it was given, as pyee's on()
+        # does, or the object itself to chain calls, as Node's does, has
+        # registered it and nothing else to tell
+        listeners = [arg for arg in unwrapped if isinstance(arg, _Listener)]
+        if listeners and any(result is it for it in [target, *listeners]):
+            result = True
+        cls._settle(json_obj, result)
 
     @classmethod
     def _handle_call_all(cls, json_obj):
         class_name = json_obj["c"]
-        func_name = json_obj["a"][0]
+        func_name = json_obj["a"][0] if json_obj["a"] else None
+        args = json_obj["a"][1:]
+        subscriptions = [
+            arg for arg in args if isinstance(arg, str) and arg.startswith("__e__")
+        ]
 
         calls = []
-        for instance_id, data in cls._instances.items():
+        for instance_id, data in list(cls._instances.items()):
             if data["class_name"] != class_name or data["is_isolated"]:
                 continue
-
             try:
+                if func_name in _REMOVERS and subscriptions:
+                    for event_id in subscriptions:
+                        cls._withdraw(json_obj.get("s"), instance_id, event_id)
+                    calls.append({"id": instance_id, "val": True, "err": None})
+                    continue
+                func = getattr(data["instance"], str(func_name), None)
+                if not callable(func):
+                    raise AttributeError(f"Could not find function: {func_name}")
                 unwrapped = cls._unwrap_arguments(
                     json_obj,
                     func_name=func_name,
                     is_call_all=True,
                     instance_id=instance_id,
                 )
-                instance = data["instance"]
-                func = getattr(instance, func_name, None)
-
-                if not (func and callable(func)):
-                    calls.append(
-                        {
-                            "id": instance_id,
-                            "err": f"Could not find function: {func_name}",
-                            "val": None,
-                        }
-                    )
-                    continue
-
                 val = func(*unwrapped)
+                listeners = [arg for arg in unwrapped if isinstance(arg, _Listener)]
+                if listeners and any(val is it for it in [data["instance"], *listeners]):
+                    val = True
                 calls.append({"id": instance_id, "val": val, "err": None})
             except Exception as e:
-                calls.append({"id": instance_id, "val": None, "err": str(e)})
+                calls.append(
+                    {"id": instance_id, "val": None, "err": str(e) or type(e).__name__}
+                )
 
-        has_awaitables = any(inspect.isawaitable(c["val"]) for c in calls)
-        if has_awaitables:
-            cls._handle_call_all_promise(json_obj, calls)
+        if any(cls._is_promise(call["val"]) for call in calls):
+
+            async def await_all():
+                results = []
+                for call in calls:
+                    if cls._is_promise(call["val"]):
+                        try:
+                            call = {**call, "val": await cls._awaitable(call["val"])}
+                        except (Exception, asyncio.CancelledError) as e:
+                            message = str(e) or type(e).__name__
+                            call = {**call, "val": None, "err": message}
+                    results.append(call)
+                return results
+
+            cls._settle(json_obj, await_all())
         else:
             json_obj["r"] = calls
 
     @classmethod
-    def _create(cls, class_name, instance_id, *args):
-        if instance_id in cls._instances:
-            return cls._instances[instance_id]["instance"]
-
+    def _create(cls, class_name, *args):
         registry_entry = cls._function_registry.get(class_name)
         if not registry_entry:
             raise ValueError(f'"{class_name}" is not a registered class')
-
-        Klass = registry_entry["Klass"]
-        return Klass(*args)
+        return registry_entry["Klass"](*args)
 
     @classmethod
     def _delete(cls, instance_id):
-        if instance_id in cls._instances:
-            del cls._instances[instance_id]
-            # Free any registered listeners associated with this instance
-            if instance_id in cls._listeners:
-                del cls._listeners[instance_id]
-            return True
-        return False
+        if instance_id not in cls._instances:
+            return False
+        # its listeners fall silent with it
+        for event_id in list(cls._listeners.get(instance_id, {})):
+            cls._release(instance_id, event_id, is_detached=True)
+        del cls._instances[instance_id]
+        return True
+
+    # --- Promises ---
+
+    @classmethod
+    def _is_promise(cls, value):
+        """Whether a result is not there yet: what Python has for a promise"""
+        return inspect.isawaitable(value) or isinstance(
+            value, concurrent.futures.Future
+        )
+
+    @classmethod
+    def _awaitable(cls, value):
+        if isinstance(value, concurrent.futures.Future):
+            return asyncio.wrap_future(value)
+        return value
+
+    @classmethod
+    def _settle(cls, json_obj, result):
+        """
+        Writes a result into its request. For one that is not there yet that
+        is the id of a promise, under which the result is handed on once it
+        is there (protocol, CALL-6).
+        """
+        if not cls._is_promise(result):
+            json_obj["r"] = result
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            if inspect.iscoroutine(result):
+                result.close()
+            raise RuntimeError(
+                f"{json_obj['f']}() returns what has to be awaited, which needs"
+                " a running event loop"
+            ) from None
+
+        cls._correlation_id += 1
+        promise_id = (
+            f"__p__{json_obj['f']}-{cls._process_id}-{cls._correlation_id}"
+        )
+        json_obj["r"] = promise_id
+        sender = json_obj.get("s")
+
+        async def settle():
+            try:
+                answer = {"r": await cls._awaitable(result)}
+            except (Exception, asyncio.CancelledError) as e:
+                answer = {"e": {"message": str(e) or type(e).__name__}}
+            cls._send({"s": sender, "i": promise_id, **answer})
+
+        task = loop.create_task(settle())
+        cls._pending.add(task)
+        task.add_done_callback(cls._pending.discard)
+
+    @classmethod
+    def _send(cls, message):
+        """Hands on what is not the answer to a request"""
+        if cls._callback:
+            cls._callback(message)
+        else:
+            logger.warning("VrpcAdapter has no callback handler set.")
+
+    @classmethod
+    def _encode(cls, json_obj):
+        """
+        A message as a JSON string. A result JSON cannot carry is answered
+        as an error (protocol, MSG-8).
+        """
+        try:
+            return json.dumps(json_obj, allow_nan=False)
+        except (TypeError, ValueError) as e:
+            answer = {key: value for key, value in json_obj.items() if key != "r"}
+            answer["e"] = {"message": f"The result cannot be encoded as JSON: {e}"}
+            return json.dumps(answer)
 
     # --- Event and Argument Handling ---
 
@@ -515,39 +619,29 @@ class VrpcAdapter:
         unwrapped = []
         client_id = json_obj.get("s")
         context = instance_id if is_call_all else json_obj.get("c")
-
         args = json_obj.get("a", [])[1:] if is_call_all else json_obj.get("a", [])
 
         for arg in args:
-            if isinstance(arg, str):
-                if arg.startswith("__f__"):
-                    callback = partial(
+            if isinstance(arg, str) and arg.startswith("__f__"):
+                unwrapped.append(
+                    partial(
                         cls._generate_callback,
                         event_id=arg,
                         client_id=client_id,
                         is_call_all=is_call_all,
                         instance_id=context,
                     )
-                    unwrapped.append(callback)
-                elif arg.startswith("__e__"):
-                    if func_name in ("on", "addListener"):
-                        cls._must_track_client = True
-                        event_name = args[0] if len(args) > 0 else None
-                        listener = cls._register_listener(
-                            client_id, context, arg, event_name, is_call_all
-                        )
-                        unwrapped.append(listener)
-                    elif func_name in ("off", "removeListener"):
-                        listener = cls._unregister_listener(client_id, context, arg)
-                        unwrapped.append(listener)
-                    else:
-                        cls._must_track_client = True
-                        listener = cls._register_listener(
-                            client_id, context, arg, None, is_call_all
-                        )
-                        unwrapped.append(listener)
-                else:
-                    unwrapped.append(arg)
+                )
+            elif isinstance(arg, str) and arg.startswith("__e__"):
+                cls._must_track_client = True
+                event_name = None
+                if func_name in _ADDERS and args and args[0] is not arg:
+                    event_name = args[0]
+                unwrapped.append(
+                    cls._register_listener(
+                        client_id, context, arg, event_name, is_call_all, func_name
+                    )
+                )
             else:
                 unwrapped.append(arg)
         return unwrapped
@@ -556,173 +650,93 @@ class VrpcAdapter:
     def _generate_callback(
         cls, *inner_args, event_id, client_id, is_call_all=False, instance_id=None
     ):
-        if not cls._callback:
-            logging.warning("VrpcAdapter has no callback handler set.")
-            return
-
         a = [instance_id, *inner_args] if is_call_all else list(inner_args)
-        cls._callback({"a": a, "s": client_id, "i": event_id})
+        cls._send({"a": a, "s": client_id, "i": event_id})
 
     @classmethod
     def _register_listener(
-        cls, client_id, instance_id, event_id, event_name, is_call_all
+        cls, client_id, instance_id, event_id, event_name, is_call_all, function=None
     ):
-        if instance_id not in cls._listeners:
-            cls._listeners[instance_id] = {}
-
-        if event_id not in cls._listeners[instance_id]:
-            listener = partial(
-                cls._generate_listener,
-                event_id=event_id,
-                instance_id=instance_id,
-                is_call_all=is_call_all,
-            )
-            cls._listeners[instance_id][event_id] = {
+        entry = cls._listeners.setdefault(instance_id, {}).get(event_id)
+        if entry is None:
+            entry = {
                 "event": event_name,
-                "clients": [client_id],
-                "listener": listener,
+                "function": function,
+                "clients": [],
+                "listener": _Listener(cls, event_id, instance_id, is_call_all),
             }
-            return listener
-
-        if client_id not in cls._listeners[instance_id][event_id]["clients"]:
-            cls._listeners[instance_id][event_id]["clients"].append(client_id)
-        return cls._listeners[instance_id][event_id]["listener"]
-
-    @classmethod
-    def _generate_listener(cls, *inner_args, event_id, instance_id, is_call_all):
-        a = [instance_id, *inner_args] if is_call_all else list(inner_args)
-        if cls._callback:
-            cls._callback({"a": a, "i": event_id})
+            cls._listeners[instance_id][event_id] = entry
+        if client_id not in entry["clients"]:
+            entry["clients"].append(client_id)
+        return entry["listener"]
 
     @classmethod
-    def _unregister_listener(cls, client_id, instance_id, event_id):
-        if instance_id in cls._listeners and event_id in cls._listeners[instance_id]:
-            entry = cls._listeners[instance_id][event_id]
-            if client_id in entry["clients"]:
-                entry["clients"].remove(client_id)
-            if not entry["clients"]:
-                listener = entry["listener"]
-                del cls._listeners[instance_id][event_id]
-                if not cls._listeners[instance_id]:
-                    del cls._listeners[instance_id]
-                return listener
-        return None
+    def _withdraw(cls, client_id, instance_id, event_id):
+        """A client no longer wants what a listener hears; the last one out releases it"""
+        entry = cls._listeners.get(instance_id, {}).get(event_id)
+        if not entry or client_id not in entry["clients"]:
+            return
+        entry["clients"].remove(client_id)
+        if not entry["clients"]:
+            cls._release(instance_id, event_id)
+
+    @classmethod
+    def _release(cls, instance_id, event_id, is_detached=False):
+        """
+        Forgets a listener and silences it. Where the object that holds it is
+        an event emitter, it is taken from there as well.
+        """
+        entry = cls._listeners[instance_id].pop(event_id)
+        if not cls._listeners[instance_id]:
+            del cls._listeners[instance_id]
+        entry["listener"].is_released = True
+        known = cls._instances.get(instance_id)
+        if is_detached or not known or entry["function"] not in _ADDERS:
+            return
+        for name in ("remove_listener", "off", "removeListener"):
+            remover = getattr(known["instance"], name, None)
+            if callable(remover):
+                try:
+                    remover(entry["event"], entry["listener"])
+                except Exception as e:
+                    logger.debug(f"Could not remove a listener of {instance_id}: {e}")
+                return
 
     @classmethod
     def _remove_all_listeners(cls, event_name, client_id, instance_id):
-        if instance_id not in cls._listeners:
-            return
-
-        events_to_delete = []
-        for event_id, data in cls._listeners[instance_id].items():
-            if data["event"] == event_name and client_id in data["clients"]:
-                data["clients"] = [c for c in data["clients"] if c != client_id]
-                try:
-                    instance = cls.get_instance(instance_id)
-                    if hasattr(instance, "remove_all_listeners"):
-                        instance.remove_all_listeners(event_name)
-                except ValueError:
-                    pass
-
-                if not data["clients"]:
-                    events_to_delete.append(event_id)
-
-        for event_id in events_to_delete:
-            del cls._listeners[instance_id][event_id]
-
-        if not cls._listeners[instance_id]:
-            del cls._listeners[instance_id]
+        """Withdraws what a client subscribed on an instance, of one event or of all"""
+        for event_id, entry in list(cls._listeners.get(instance_id, {}).items()):
+            if event_name is None or entry["event"] == event_name:
+                cls._withdraw(client_id, instance_id, event_id)
 
     @classmethod
     def _unregister_client(cls, client_id):
         """Called by the Agent when a client drops off"""
         for instance_id, events in list(cls._listeners.items()):
-            for event_id, data in list(events.items()):
-                if client_id in data["clients"]:
-                    data["clients"].remove(client_id)
-                    if not data["clients"]:
-                        try:
-                            instance = cls.get_instance(instance_id)
-                            if hasattr(instance, "remove_listener"):
-                                instance.remove_listener(
-                                    data["event"], data["listener"]
-                                )
-                        except ValueError:
-                            pass
-                        del events[event_id]
-            if not events:
-                del cls._listeners[instance_id]
-
-    # --- Promise Handlers ---
-
-    @classmethod
-    def _handle_promise(cls, json_obj, awaitable):
-        if not cls._callback:
-            logging.error("Cannot handle promise, no callback handler is set.")
-            return
-
-        cls._correlation_id += 1
-        promise_id = f"__p__{json_obj['f']}-{cls._correlation_id}"
-        json_obj["r"] = promise_id
-
-        async def await_and_callback():
-            try:
-                result = await awaitable
-                cls._callback({**json_obj, "r": result, "i": promise_id})
-            except Exception as e:
-                cls._callback({**json_obj, "e": {"message": str(e)}, "i": promise_id})
-
-        try:
-            loop = asyncio.get_running_loop()
-            loop.create_task(await_and_callback())
-        except RuntimeError:
-            logging.error("No running asyncio event loop to handle promise.")
-
-    @classmethod
-    def _handle_call_all_promise(cls, json_obj, calls):
-        if not cls._callback:
-            logging.error("Cannot handle promise, no callback handler is set.")
-            return
-
-        cls._correlation_id += 1
-        promise_id = f"__p__{json_obj['f']}-{cls._correlation_id}"
-        json_obj["r"] = promise_id
-
-        async def await_all():
-            results = []
-            for call in calls:
-                if inspect.isawaitable(call["val"]):
-                    try:
-                        val = await call["val"]
-                        results.append({"id": call["id"], "val": val, "err": None})
-                    except Exception as e:
-                        results.append({"id": call["id"], "val": None, "err": str(e)})
-                else:
-                    results.append(call)
-
-            cls._callback({**json_obj, "r": results, "i": promise_id})
-
-        try:
-            loop = asyncio.get_running_loop()
-            loop.create_task(await_all())
-        except RuntimeError:
-            logging.error("No running asyncio event loop to handle promise.")
+            for event_id in list(events):
+                cls._withdraw(client_id, instance_id, event_id)
 
     # --- Python Utilities ---
 
     @classmethod
-    def _extract_member_functions(cls, klass):
-        return [
-            name
-            for name, func in inspect.getmembers(klass, predicate=inspect.isfunction)
-            if name not in cls._blacklist
-        ]
-
-    @classmethod
-    def _extract_static_functions(cls, klass):
-        return [
-            name
-            for name, func in inspect.getmembers(klass)
-            if (inspect.isfunction(func) or inspect.isbuiltin(func))
-            and name in klass.__dict__
-        ]
+    def _extract_functions(cls, klass, only_public=True):
+        """
+        The functions of a class a request can call: those of its instances,
+        and those of the class itself - static methods and class methods.
+        Inherited ones are among them, Python's own (__len__) never.
+        """
+        member_functions, static_functions = [], []
+        for name in dir(klass):
+            if name in cls._blacklist or (name.startswith("__") and name.endswith("__")):
+                continue
+            if only_public and name.startswith("_"):
+                continue
+            try:
+                raw = inspect.getattr_static(klass, name)
+            except AttributeError:
+                continue
+            if isinstance(raw, (staticmethod, classmethod)):
+                static_functions.append(name)
+            elif inspect.isfunction(raw):
+                member_functions.append(name)
+        return member_functions, static_functions
