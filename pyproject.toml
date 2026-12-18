@@ -40,7 +40,8 @@ dependencies = [
 test = [
     "pytest",
     "pytest-asyncio",
-    "pytest-mock"
+    "pytest-mock",
+    "paho-mqtt>=2.0"
 ]
 
 [project.urls]
@@ -49,5 +50,7 @@ Repository = "https://github.com/heisenware/vrpc-py"
 Issues = "https://github.com/heisenware/vrpc-py/issues"
 
 [tool.pytest.ini_options]
-norecursedirs = "tests/adapter/fixtures"
+testpaths = ["tests"]
+norecursedirs = ["tests/adapter/fixtures", "node_modules", ".*"]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

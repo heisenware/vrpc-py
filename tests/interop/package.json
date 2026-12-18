@@ -1,0 +1,13 @@
+{
+  "name": "vrpc-py-interop-test",
+  "version": "1.0.0",
+  "description": "The JavaScript side of the tests in this folder: an agent and a client of vrpc-js",
+  "private": true,
+  "license": "MIT",
+  "engines": {
+    "node": "^20.19.0 || >=22.12.0"
+  },
+  "dependencies": {
+    "vrpc": "^3.21.0"
+  }
+}

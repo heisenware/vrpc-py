@@ -1,0 +1,318 @@
+"""
+The agent the tests talk to: classes that show one thing each, served from the
+command line as the program of a user would be.
+
+Environment:
+  TEST_CREATE  instances the program makes before it serves:
+               <class>:<instance>[,<class>:<instance>...]
+"""
+
+import asyncio
+import os
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+from pyee import EventEmitter
+
+from vrpc import VrpcAdapter, VrpcAgent
+
+
+class Calc:
+    """Keeps a value. Its functions take and return what a call can carry."""
+
+    def __init__(self, value=0):
+        self._value = value
+
+    def add(self, x):
+        self._value += x
+        return self._value
+
+    def value(self):
+        return self._value
+
+    def echo(self, value):
+        return value
+
+    def collect(self, *values):
+        return list(values)
+
+    def defaults(self, a, b=2, c="three"):
+        return [a, b, c]
+
+    def nothing(self):
+        pass
+
+    def fail(self, message="broken"):
+        raise RuntimeError(message)
+
+    def unserializable(self):
+        return {1, 2, 3}
+
+    async def later(self, value, seconds=0.01):
+        await asyncio.sleep(seconds)
+        return value
+
+    async def fail_later(self, message="broken later"):
+        await asyncio.sleep(0.01)
+        raise RuntimeError(message)
+
+    def _hidden(self):
+        return "hidden"
+
+    @staticmethod
+    def version():
+        return "1.0"
+
+    @staticmethod
+    def multiply(a, b):
+        return a * b
+
+    @staticmethod
+    async def multiply_later(a, b):
+        await asyncio.sleep(0.01)
+        return a * b
+
+    @classmethod
+    def name(cls):
+        return cls.__name__
+
+
+class Picky:
+    """A class whose constructor does not take everything"""
+
+    constructed = 0
+
+    def __init__(self, size):
+        if not isinstance(size, int) or size < 0:
+            raise ValueError("size must not be negative")
+        Picky.constructed += 1
+        self._size = size
+
+    def size(self):
+        return self._size
+
+    def fits(self, limit):
+        if self._size > limit:
+            raise ValueError("does not fit")
+        return True
+
+    @staticmethod
+    def count():
+        return Picky.constructed
+
+
+class Caller:
+    """Calls the functions it is given"""
+
+    def call(self, callback, *args):
+        callback(*args)
+
+    def call_twice(self, callback):
+        callback(1)
+        callback(2)
+
+    def call_both(self, first, second):
+        first("first")
+        second("second")
+
+    def call_with_a_set(self, callback):
+        callback({1, 2})
+
+    def call_after(self, callback, value, seconds=0.05):
+        asyncio.get_running_loop().call_later(seconds, callback, value)
+
+    @staticmethod
+    def call_static(callback, value):
+        callback(value)
+
+
+class Emitter(EventEmitter):
+    """What a Python program has for events: an EventEmitter of pyee"""
+
+    def __init__(self):
+        super().__init__()
+
+    def trigger(self, event, *args):
+        self.emit(event, *args)
+
+    def count(self, event):
+        return len(self.listeners(event))
+
+
+class Signal:
+    """Keeps its listeners itself, under the names JavaScript uses"""
+
+    def __init__(self):
+        self._listeners = {}
+        self._handlers = []
+
+    def on(self, event, listener):
+        self._listeners.setdefault(event, []).append(listener)
+
+    def off(self, event, listener):
+        if listener in self._listeners.get(event, []):
+            self._listeners[event].remove(listener)
+
+    def trigger(self, event, *args):
+        for listener in list(self._listeners.get(event, [])):
+            listener(*args)
+
+    def count(self, event):
+        return len(self._listeners.get(event, []))
+
+    def on_value(self, handler):
+        self._handlers.append(handler)
+
+    def off_value(self, handler):
+        if handler in self._handlers:
+            self._handlers.remove(handler)
+
+    def set_value(self, value):
+        for handler in list(self._handlers):
+            handler(value)
+
+    def set_a_set(self):
+        self.set_value({1, 2})
+
+    def handlers(self):
+        return len(self._handlers)
+
+
+class Base:
+    def inherited(self):
+        return "base"
+
+    def overridden(self):
+        return "base"
+
+    @staticmethod
+    def inherited_static():
+        return "base static"
+
+
+class Derived(Base):
+    def overridden(self):
+        return "derived"
+
+    def own(self):
+        return "own"
+
+
+class Documented:
+    """A class whose docstrings describe it"""
+
+    def __init__(self, name: str, size: int = 3):
+        """
+        Makes a thing
+
+        :param name: what it is called
+        :param size: how big it is
+        """
+        self._name = name
+        self._size = size
+
+    def resize(self, size: int) -> int:
+        """
+        Changes the size
+
+        :param size: the new size
+        :returns: the size it had
+        """
+        old, self._size = self._size, size
+        return old
+
+    def undocumented(self):
+        return self._name
+
+
+class Promises:
+    """Returns what Python has for a promise: what is awaited for its result"""
+
+    pool = ThreadPoolExecutor(max_workers=2)
+
+    async def coroutine(self, value):
+        await asyncio.sleep(0.01)
+        return value
+
+    def future(self, value):
+        loop = asyncio.get_running_loop()
+        future = loop.create_future()
+        loop.call_later(0.01, future.set_result, value)
+        return future
+
+    def task(self, value):
+        return asyncio.ensure_future(self.coroutine(value))
+
+    def failing_future(self, message):
+        loop = asyncio.get_running_loop()
+        future = loop.create_future()
+        loop.call_later(0.01, future.set_exception, RuntimeError(message))
+        return future
+
+    def cancelled_task(self):
+        task = asyncio.ensure_future(asyncio.sleep(60))
+        asyncio.get_running_loop().call_later(0.01, task.cancel)
+        return task
+
+    def thread(self, value):
+        """What a pool of threads gives for work that would block"""
+        return Promises.pool.submit(lambda: (time.sleep(0.01), value)[1])
+
+    async def to_thread(self, seconds):
+        """Work that blocks, done so that the agent serves meanwhile"""
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(None, time.sleep, seconds)
+        return "done"
+
+    def call_from_thread(self, callback, value):
+        threading.Thread(target=callback, args=(value,)).start()
+
+    def emit_from_thread(self, handler, value):
+        threading.Thread(target=lambda: [handler(value), handler(value)]).start()
+
+
+class Slow:
+    """Keeps the program busy"""
+
+    def block(self, seconds):
+        time.sleep(seconds)
+        return "done"
+
+
+class Program:
+    """What the program of the agent does while the agent serves"""
+
+    agent = None
+
+    @staticmethod
+    def create(class_name, instance, *args):
+        Program.agent.create(class_name, instance, list(args))
+        return True
+
+    @staticmethod
+    def end(unregister=False):
+        asyncio.ensure_future(Program.agent.end(unregister))
+        return True
+
+
+for klass in (
+    Calc,
+    Picky,
+    Caller,
+    Emitter,
+    Signal,
+    Derived,
+    Documented,
+    Promises,
+    Slow,
+    Program,
+):
+    VrpcAdapter.register(klass)
+
+
+if __name__ == "__main__":
+    for entry in filter(None, os.environ.get("TEST_CREATE", "").split(",")):
+        VrpcAdapter.create(*entry.split(":"))
+    Program.agent = VrpcAgent.from_commandline()
+    asyncio.run(Program.agent.serve())
