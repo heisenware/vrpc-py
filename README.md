@@ -66,6 +66,32 @@ if __name__ == "__main__":
     agent.serve()
 ```
 
+### Declare what changes nothing
+
+A function whose call changes nothing another caller, a device or storage
+could observe - no instance state, no stored record, no device output, no
+message to others - says so with a `:nosideeffects:` field in its
+docstring (JSDoc's `@nosideeffects` in vrpc-js):
+
+```python
+def read_progress(self):
+    """
+    How far the processing is.
+
+    :nosideeffects:
+    :returns: percent done
+    """
+    return self.progress
+```
+
+The class info then carries `"nosideeffects": true` for the function, and a
+broker that reads it can let a connection call such functions and nothing
+else. A function without the field counts as having side effects. For code
+whose docstrings you cannot change, declare at registration:
+`VrpcAdapter.register(Vendor, meta={"read": {"nosideeffects": True}})`.
+`nosideeffects(class_info, function_name)`, exported by `vrpc`, answers the
+question for any function of a class info.
+
 ### 2. Control it from Anywhere (e.g., Python / Node.js / React)
 
 Once your Python agent is running, you can interact with it transparently from any VRPC client. Here is how you would call it from another Python script:

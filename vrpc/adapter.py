@@ -75,7 +75,14 @@ class VrpcAdapter:
                     logging.warning(f"Failed to auto-register from {file_path}: {e}")
 
     @classmethod
-    def register(cls, code, only_public=True, with_new=True, schema=None):
+    def register(cls, code, only_public=True, with_new=True, schema=None, meta=None):
+        """
+        Registers a class, given as class or as a module path.
+
+        `meta` declares meta data per function for code whose docstrings
+        cannot carry it, merged over what the docstrings give, e.g.
+        `{"read": {"nosideeffects": True}}`.
+        """
         if isinstance(code, str):
             abs_path = Path(code).resolve()
             if not abs_path.exists():
@@ -87,19 +94,19 @@ class VrpcAdapter:
 
             found_class = getattr(module, module_name, None)
             if inspect.isclass(found_class):
-                cls._register_class(found_class, only_public, with_new, schema)
+                cls._register_class(found_class, only_public, with_new, schema, meta)
             else:
                 for name, obj in inspect.getmembers(module):
                     if inspect.isclass(obj) and obj.__module__ == module_name:
-                        cls._register_class(obj, only_public, with_new, schema)
+                        cls._register_class(obj, only_public, with_new, schema, meta)
                         break
         elif inspect.isclass(code):
-            cls._register_class(code, only_public, with_new, schema)
+            cls._register_class(code, only_public, with_new, schema, meta)
         else:
             raise TypeError("Registration requires a class or a module path string.")
 
     @classmethod
-    def register_instance(cls, obj, class_name, instance, only_public=True):
+    def register_instance(cls, obj, class_name, instance, only_public=True, meta=None):
         member_functions = cls._extract_member_functions(obj.__class__)
         if only_public:
             member_functions = [m for m in member_functions if not m.startswith("_")]
@@ -111,7 +118,7 @@ class VrpcAdapter:
                 "static_functions": [],
                 "member_functions": member_functions,
                 "schema": None,
-                "meta": {},
+                "meta": cls._compose_meta({}, meta, member_functions),
             }
 
         cls._instances[instance] = {
@@ -190,7 +197,7 @@ class VrpcAdapter:
     # --- Private Registration & Parsing Implementation ---
 
     @classmethod
-    def _register_class(cls, klass, only_public, with_new, schema):
+    def _register_class(cls, klass, only_public, with_new, schema, declared=None):
         class_name = klass.__name__
         static_functions = cls._extract_static_functions(klass)
         if only_public:
@@ -200,7 +207,9 @@ class VrpcAdapter:
         if only_public:
             member_functions = [m for m in member_functions if not m.startswith("_")]
 
-        meta = cls._parse_docstrings(klass)
+        meta = cls._compose_meta(
+            cls._parse_docstrings(klass), declared, static_functions + member_functions
+        )
 
         cls._function_registry[class_name] = {
             "Klass": klass,
@@ -296,7 +305,28 @@ class VrpcAdapter:
                         "params": normalize_params(parsed.params, sig_info),
                         "ret": normalize_return(parsed.returns, return_annotation),
                     }
+                    # a `:nosideeffects:` field, JSDoc's @nosideeffects:
+                    # calling the function changes nothing another caller,
+                    # a device or storage could observe (protocol, 16.3)
+                    if any(m.args and m.args[0] == "nosideeffects" for m in parsed.meta):
+                        meta[name]["nosideeffects"] = True
         return meta
+
+    @classmethod
+    def _compose_meta(cls, meta, declared, published):
+        """
+        The meta data a class publishes: what its docstrings give, with the
+        meta data declared at registration merged over it function by
+        function, for the published functions only.
+        """
+        merged = {name: dict(entry) for name, entry in (meta or {}).items()}
+        for name, fields in (declared or {}).items():
+            merged[name] = {**merged.get(name, {}), **fields}
+        return {
+            name: entry
+            for name, entry in merged.items()
+            if name == "__createShared__" or name in published
+        }
 
     # --- Private Execution Handling ---
 
