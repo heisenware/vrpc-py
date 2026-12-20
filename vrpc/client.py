@@ -18,6 +18,7 @@ from . import _pattern
 from ._mqtt import (
     KEEPALIVE,
     RECONNECT_PERIOD,
+    Subscriptions,
     connection_options,
     is_refusal,
     next_delay,
@@ -148,7 +149,7 @@ class VrpcClient(EventEmitter):
       connect: the client is connected, and the broker took its subscriptions
       offline: the broker could not be reached, or the connection is lost
       reconnect: the client tries its broker again
-      error (exception): the broker refused the client
+      error (exception): the broker refused the client, or subscriptions of it
       agent (info): an agent announced itself, or went offline
       class (info): an agent announced what a class offers
       instanceNew (names, where): shared instances that are new
@@ -243,8 +244,13 @@ class VrpcClient(EventEmitter):
         self._keep_trying = False
         self._failure = None
         self._probe_timer = None
+        self._subscribed = Subscriptions(self.qos, self._report)
 
         self.on("error", lambda err: logger.debug(f"Client error: {err}"))
+
+    def _report(self, error):
+        logger.error(str(error))
+        self.emit("error", error)
 
     # --- Connection ---
 
@@ -400,7 +406,8 @@ class VrpcClient(EventEmitter):
         # everything is declared again as agents show up (CL-6)
         for declaration in self._declarations.values():
             declaration.is_confirmed = False
-        await self._client.subscribe([(topic, self.qos) for topic in topics])
+        # what the broker refuses is told as an error, and tried again (TR-7)
+        await self._subscribed.subscribe(self._client, topics)
         logger.info("Client connected successfully.")
         self._is_connected = True
         self._connected.set()
@@ -416,6 +423,7 @@ class VrpcClient(EventEmitter):
                 ),
                 2,
             )
+        await self._subscribed.release(self._client)
 
     def _spawn(self, coroutine):
         """Runs something next to the messages: a loop does not keep its tasks"""

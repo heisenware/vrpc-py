@@ -3,9 +3,11 @@ What an agent does when a connection leaves that holds something on it: an
 isolated instance or a listener (protocol, section 8.2)
 """
 
+import time
+
 import pytest
 
-from tests.harness import until
+from tests.harness import PROTOCOL, until
 
 
 def leave(connection, how):
@@ -140,3 +142,117 @@ def test_the_presence_of_another_connection_does_not_delete_what_is_mine(
     stranger.end()
     connection.settle(agent)
     assert connection.call(agent, f"Calc/{name}/value") == 4
+
+
+# --- after the agent was away (protocol, section 8.3) ---
+
+OWNER = "test/hmi-3/s3cr3ts3cr3ts3cr3t"
+
+
+def away(start_agent, start_fake_broker, window="1.5", answers_probes=True):
+    """
+    An agent that holds an isolated instance of a connection, lost its own
+    connection and came back: it did not hear who left meanwhile
+    """
+    broker = start_fake_broker()
+    agent = start_agent(
+        broker=broker, is_ready=False, env={"TEST_PRESENCE_WINDOW": window}
+    )
+    until(lambda: broker.on(f"{agent.topic}/__agentInfo__"), "the agent to serve")
+    request = {"a": ["mine"], "i": 1, "s": OWNER, "v": PROTOCOL}
+    if answers_probes:
+        request["p"] = "test/host/operator-anna"
+    broker.deliver(f"{agent.topic}/Calc/__static__/__createIsolated__", request)
+    until(lambda: broker.on(OWNER), "the instance")
+    broker.quiet()
+    broker.drop()
+    until(lambda: len(broker.on(f"{agent.topic}/__agentInfo__")) == 2, "it to be back", 15)
+    return broker, agent
+
+
+def is_deleted(broker, agent):
+    """No request reaches the instance any more"""
+    return [
+        packet
+        for packet in broker.all("unsubscribe")
+        if f"{agent.topic}/Calc/mine/+" in packet["topics"]
+    ]
+
+
+def test_an_agent_that_was_away_asks_who_it_watches_whether_they_are_there(
+    start_agent, start_fake_broker
+):
+    # AG-15: at once, and again within the window
+    broker, agent = away(start_agent, start_fake_broker)
+    probes = until(lambda: broker.on(f"{OWNER}/__probe__"), "the probe", 3)
+    assert probes[0]["json"] == {"agent": agent.name, "v": PROTOCOL}
+    assert probes[0]["retain"] is False
+    until(lambda: len(broker.on(f"{OWNER}/__probe__")) == 3, "it to ask again", 3)
+    # it subscribed the presence before it asked
+    packets = broker.all()
+    asked = packets.index(broker.on(f"{OWNER}/__probe__")[0])
+    listening = [
+        topic
+        for packet in packets[:asked]
+        if packet["cmd"] == "subscribe" and packet["connection"] == 2
+        for topic in packet["topics"]
+    ]
+    assert f"{OWNER}/__clientInfo__" in listening
+
+
+def test_a_connection_that_stays_silent_is_treated_as_gone(
+    start_agent, start_fake_broker
+):
+    # AG-15: as if its presence said offline
+    broker, agent = away(start_agent, start_fake_broker)
+    until(lambda: is_deleted(broker, agent), "its instance to be deleted", 5)
+    assert f"{OWNER}/__clientInfo__" in [
+        topic for packet in broker.all("unsubscribe") for topic in packet["topics"]
+    ]
+
+
+def test_a_connection_that_answers_the_probe_stays(start_agent, start_fake_broker):
+    # CL-12: its presence online, on the topic of its will
+    broker, agent = away(start_agent, start_fake_broker)
+    until(lambda: broker.on(f"{OWNER}/__probe__"), "the probe", 3)
+    broker.deliver(f"{OWNER}/__clientInfo__", {"status": "online", "v": PROTOCOL})
+    time.sleep(2.5)
+    assert not is_deleted(broker, agent)
+    assert len(broker.on(f"{OWNER}/__probe__")) < 3
+
+
+def test_a_connection_that_sends_a_request_stays(start_agent, start_fake_broker):
+    # AG-15: any request shows that it is there
+    broker, agent = away(start_agent, start_fake_broker)
+    request = {"a": [], "i": 2, "s": OWNER, "v": PROTOCOL, "p": "test/host/operator-anna"}
+    broker.deliver(f"{agent.topic}/Calc/mine/value", request)
+    time.sleep(2.5)
+    assert not is_deleted(broker, agent)
+
+
+def test_a_connection_that_does_not_answer_probes_is_never_judged(
+    start_agent, start_fake_broker
+):
+    # AG-13, AG-15: nobody can tell a client that does not answer from one
+    # that is gone
+    broker, agent = away(start_agent, start_fake_broker, answers_probes=False)
+    time.sleep(2.5)
+    assert broker.on(f"{OWNER}/__probe__") == []
+    assert not is_deleted(broker, agent)
+
+
+def test_nobody_is_probed_while_the_agent_stays_connected(agent, connect, connection):
+    # AG-13
+    owner = connect()
+    owner.create(agent, "Calc", is_isolated=True, p="test/host/operator-anna")
+    owner.subscribe(f"{owner.id}/__probe__")
+    connection.settle(agent)
+    time.sleep(0.5)
+    assert owner.on(f"{owner.id}/__probe__") == []
+
+
+def test_a_window_of_zero_checks_nothing(start_agent, start_fake_broker):
+    broker, agent = away(start_agent, start_fake_broker, window="0")
+    time.sleep(1)
+    assert broker.on(f"{OWNER}/__probe__") == []
+    assert not is_deleted(broker, agent)

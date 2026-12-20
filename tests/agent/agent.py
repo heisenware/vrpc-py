@@ -6,9 +6,12 @@ Environment:
   TEST_CREATE           instances the program makes before it serves:
                         <class>:<instance>[,<class>:<instance>...]
   TEST_DISPOSE_TIMEOUT  how long an instance gets to give back what it holds
+  TEST_PRESENCE_WINDOW  how long a connection gets to show that it is there
+  TEST_LOG              the level to log at, to see what an agent does: DEBUG
 """
 
 import asyncio
+import logging
 import os
 import threading
 import time
@@ -563,5 +566,9 @@ if __name__ == "__main__":
         VrpcAdapter.create(*entry.split(":"))
     if "TEST_DISPOSE_TIMEOUT" in os.environ:
         VrpcAdapter.dispose_timeout = float(os.environ["TEST_DISPOSE_TIMEOUT"])
+    if "TEST_LOG" in os.environ:
+        logging.basicConfig(level=os.environ["TEST_LOG"], format="%(relativeCreated)d %(name)s %(message)s")
     Program.agent = VrpcAgent.from_commandline()
+    if "TEST_PRESENCE_WINDOW" in os.environ:
+        Program.agent.presence_window = float(os.environ["TEST_PRESENCE_WINDOW"])
     asyncio.run(Program.agent.serve())

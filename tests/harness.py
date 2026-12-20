@@ -738,11 +738,11 @@ class Connection:
             raise RemoteError(error_message(answer))
         return answer.get("r")
 
-    def create(self, agent, class_name, *args, name=None, is_isolated=False):
+    def create(self, agent, class_name, *args, name=None, is_isolated=False, **more):
         """Creates an instance and returns its name"""
         kind = "__createIsolated__" if is_isolated else "__createShared__"
         name = name or unique(class_name.lower())
-        assert self.call(agent, f"{class_name}/{kind}", [name, *args]) == name
+        assert self.call(agent, f"{class_name}/{kind}", [name, *args], **more) == name
         return name
 
     def is_unanswered(self, i, agent):

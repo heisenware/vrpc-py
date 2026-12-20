@@ -122,3 +122,64 @@ def test_an_agent_that_cannot_reach_its_broker_says_so(start_agent):
     agent = start_agent(broker="mqtt://127.0.0.1:9", is_ready=False)
     until(lambda: agent.log, "the agent to say something", 15)
     assert "127.0.0.1" in agent.log or "onnect" in agent.log
+
+
+def test_a_subscription_the_broker_refuses_is_told_and_tried_again(
+    start_agent, start_fake_broker
+):
+    # TR-7: a broker that asks an authorization service may refuse everything
+    # while that service is away
+    broker = start_fake_broker()
+    broker.refuses = lambda topic: topic.endswith("/Calc/__static__/version")
+    agent = start_agent(broker=broker, is_ready=False)
+    refused = f"{agent.topic}/Calc/__static__/version"
+    # it serves what it can meanwhile (AG-1: the broker answered)
+    until(lambda: broker.on(f"{agent.topic}/__agentInfo__"), "the agent to serve")
+    until(lambda: "The broker refused to subscribe" in agent.log, "it to say so")
+    assert refused in agent.log
+
+    def tries():
+        return [p for p in broker.all("subscribe") if refused in p["topics"]]
+
+    until(lambda: len(tries()) == 3, "it to try again", 8)
+    # what it tries again is what was refused, less and less often
+    assert tries()[1]["topics"] == [refused]
+    first, second = (b["at"] - a["at"] for a, b in zip(tries(), tries()[1:]))
+    assert 0.8 < first < second
+    assert agent.is_running
+
+
+def test_a_subscription_that_is_granted_at_last_is_tried_no_more(
+    start_agent, start_fake_broker
+):
+    broker = start_fake_broker()
+    broker.refuses = lambda topic: topic.endswith("/Calc/__static__/version")
+    agent = start_agent(broker=broker, is_ready=False)
+    refused = f"{agent.topic}/Calc/__static__/version"
+    until(lambda: broker.on(f"{agent.topic}/__agentInfo__"), "the agent to serve")
+    broker.refuses = lambda topic: False
+    until(lambda: broker.subscribed().count(refused) == 2, "it to try again", 5)
+    time.sleep(2.5)
+    assert broker.subscribed().count(refused) == 2
+
+
+def test_what_an_earlier_run_left_behind_is_cleared(start_agent, connect):
+    # AG-12: the class info of a class the agent does not offer any more
+    left = connect()
+    name = "returning"
+    for level in ("__classInfo__", "__classInfoConcise__"):
+        info = {"className": "Ghost", "instances": ["old"], "memberFunctions": [], "v": 3}
+        left.publish(f"test/{name}/Ghost/{level}", info, retain=True)
+    left.subscribe(f"test/{name}/Ghost/+")
+    until(lambda: len(left.on(f"test/{name}/Ghost/__classInfo__")) == 1, "it to be kept")
+    agent = start_agent(name=name)
+    for level in ("__classInfo__", "__classInfoConcise__"):
+        until(
+            lambda: left.on(f"{agent.topic}/Ghost/{level}")[-1]["text"] == "",
+            f"{level} to be cleared",
+        )
+    # nobody who comes later hears of it, and what the agent offers stays
+    late = connect()
+    late.subscribe(f"{agent.topic}/+/__classInfoConcise__")
+    assert late.class_info(agent, "Calc")["className"] == "Calc"
+    assert late.on(f"{agent.topic}/Ghost/__classInfoConcise__") == []

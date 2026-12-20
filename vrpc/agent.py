@@ -16,6 +16,7 @@ from pyee.asyncio import AsyncIOEventEmitter as EventEmitter
 from ._mqtt import (
     KEEPALIVE,
     RECONNECT_PERIOD,
+    Subscriptions,
     connection_options,
     is_refusal,
     next_delay,
@@ -43,7 +44,7 @@ class VrpcAgent(EventEmitter):
         subscriptions, and it announced itself
       offline: the broker could not be reached, or the connection is lost
       reconnect: the agent tries its broker again
-      error (exception): the broker refused the agent
+      error (exception): the broker refused the agent, or subscriptions of it
       clientGone (connection id): a connection left that held something
       end: the agent was ended
     """
@@ -59,7 +60,17 @@ class VrpcAgent(EventEmitter):
         version: str = "",
         best_effort: bool = True,
         mqtt_client_id: str = None,
+        presence_window: float = 90,
     ):
+        """
+        :param presence_window: after the agent connected anew, the seconds
+            a connection that holds something here has to show that it is
+            still there. One that does not is treated as gone, see the
+            'clientGone' event; it must fit a client's own reconnect. Only
+            connections whose requests say that they answer probes are ever
+            judged so, and nobody is probed while the agent stays connected.
+            0 checks nothing.
+        """
         super().__init__()
 
         self.agent = agent or self._generate_agent_name()
@@ -70,6 +81,7 @@ class VrpcAgent(EventEmitter):
         self.token = token
         self.version = version
         self.qos = 0 if best_effort else 1
+        self.presence_window = presence_window
 
         self._validate_domain(self.domain)
         self._validate_agent(self.agent)
@@ -85,8 +97,14 @@ class VrpcAgent(EventEmitter):
         self._tasks = set()
         self._is_ending = False
         self._unregister = False
-        # The connections whose presence the agent subscribes (AG-10)
+        # The connections whose presence the agent subscribes (AG-10), the
+        # client ids of those that answer probes, and those that have yet
+        # to show that they are there after the agent was away (AG-15)
         self._watched = set()
+        self._answering = {}
+        self._unconfirmed = set()
+        self._connections = 0
+        self._subscriptions = Subscriptions(self.qos, self._report)
         # What the adapter told that changes the topics or the class infos,
         # and whether a request is at work that deals with it before its
         # answer
@@ -261,18 +279,67 @@ class VrpcAgent(EventEmitter):
         (protocol, AG-1). Every connection subscribes afresh (TR-2).
         """
         topics = self._generate_topics()
-        topics += [f"{client_id}{_CLIENT_INFO}" for client_id in self._watched]
-        if topics:
-            await self._client.subscribe([(topic, self.qos) for topic in topics])
+        presences = [f"{client_id}{_CLIENT_INFO}" for client_id in self._watched]
+        # what an earlier run left behind under the agent's name (AG-12)
+        left = [f"{self.base_topic}/+/__classInfoConcise__"]
+        await self._subscribe(topics + presences + left)
         await self._publish_agent_info()
         for class_name in VrpcAdapter.get_available_classes():
             await self._publish_class_infos(class_name)
         logger.info(f"Agent '{self.agent}' connected and listening for messages.")
         self.emit("connect")
+        # An agent that was away did not hear who left meanwhile (AG-15)
+        self._connections += 1
+        self._unconfirmed = set()
+        if self._connections > 1 and self.presence_window > 0:
+            self._unconfirmed = {
+                client_id
+                for client_id in self._watched
+                if client_id in self._answering
+                # no answer could arrive where the broker refused to listen
+                and f"{client_id}{_CLIENT_INFO}" not in self._subscriptions.refused
+            }
+            self._spawn(self._check_presence(self._client))
+
+    async def _subscribe(self, topics):
+        """Subscribes, and returns once the broker answered (AG-1, TR-7)"""
+        await self._subscriptions.subscribe(self._client, topics)
+
+    def _report(self, error):
+        logger.error(str(error))
+        self.emit("error", error)
+
+    async def _check_presence(self, client):
+        """
+        Gives the connections the agent watches a window to show that they
+        are there: any request does, and so does their presence. Those that
+        stay silent are asked, at once and again, and are gone when the
+        window ran out. It runs only while the agent is connected.
+        """
+        for _ in range(3):
+            for client_id in list(self._unconfirmed):
+                probe = json.dumps({"agent": self.agent, "v": VRPC_PROTOCOL_VERSION})
+                await self._publish(f"{client_id}/__probe__", probe)
+            await asyncio.sleep(self.presence_window / 3)
+            if self._client is not client:
+                return
+        for client_id in list(self._unconfirmed):
+            logger.info(f"Client '{client_id}' did not show that it is there.")
+            await self._client_gone(client_id)
+
+    def _heard(self, client_id, answers_as=None):
+        """
+        A connection showed itself: it is there. One that answers probes
+        says so in its requests, and names who it belongs to (CL-12).
+        """
+        self._unconfirmed.discard(client_id)
+        if isinstance(answers_as, str) and answers_as:
+            self._answering[client_id] = answers_as
 
     async def _say_goodbye(self):
         with suppress(Exception):
             await asyncio.wait_for(self._publish_goodbye(), 2)
+        await self._subscriptions.release(self._client)
 
     async def _publish_goodbye(self):
         info = f"{self.base_topic}/__agentInfo__"
@@ -309,6 +376,8 @@ class VrpcAgent(EventEmitter):
         try:
             if len(tokens) == 4 and topic.endswith(_CLIENT_INFO):
                 await self._handle_client_info_message(topic, payload)
+            elif len(tokens) == 4 and tokens[3] == "__classInfoConcise__":
+                await self._handle_class_info_message(tokens[2], bool(message.retain))
             elif len(tokens) == 5:
                 await self._handle_request(tokens, payload)
         except aiomqtt.MqttError:
@@ -328,6 +397,7 @@ class VrpcAgent(EventEmitter):
         sender = json_obj.get("s")
         if not self._is_connection_id(sender):
             return
+        self._heard(sender, json_obj.get("p"))
         self._is_handling = True
         try:
             must_track = VrpcAdapter._call(json_obj)
@@ -353,12 +423,38 @@ class VrpcAgent(EventEmitter):
         for class_name in changed:
             await self._publish_class_infos(class_name)
 
+    async def _handle_class_info_message(self, class_name, is_retained):
+        """
+        Clears the class info of a class the agent does not offer that the
+        broker retained under its name: what an earlier run left behind. One
+        that is routed live comes from an agent that runs (AG-12).
+        """
+        if not is_retained or class_name in VrpcAdapter._function_registry:
+            return
+        logger.info(f"Clearing the class info an earlier run left of {class_name}")
+        for level in ("__classInfo__", "__classInfoConcise__"):
+            await self._client.publish(
+                f"{self.base_topic}/{class_name}/{level}",
+                payload="",
+                qos=self.qos,
+                retain=True,
+            )
+
     async def _handle_client_info_message(self, topic, json_obj):
         """Handles a client's status message (e.g., going offline)."""
         client_id = topic[: -len(_CLIENT_INFO)]
-        if json_obj.get("status") != "offline" or client_id not in self._watched:
+        if client_id not in self._watched:
             return
-        logger.info(f"Client '{client_id}' went offline, cleaning up resources.")
+        if json_obj.get("status") == "online":
+            # the answer to a probe (CL-12)
+            self._heard(client_id)
+        elif json_obj.get("status") == "offline":
+            logger.info(f"Client '{client_id}' went offline, cleaning up resources.")
+            await self._client_gone(client_id)
+
+    async def _client_gone(self, client_id):
+        """A connection left, or did not show that it is still there"""
+        topic = f"{client_id}{_CLIENT_INFO}"
         # what the connection held goes with it (AG-11, INST-7)
         VrpcAdapter._unregister_client(client_id)
         self._is_handling = True
@@ -371,7 +467,9 @@ class VrpcAgent(EventEmitter):
         for class_name in await self._serve_changes():
             await self._publish_class_infos(class_name)
         self._watched.discard(client_id)
-        await self._client.unsubscribe(topic)
+        self._unconfirmed.discard(client_id)
+        self._answering.pop(client_id, None)
+        await self._subscriptions.unsubscribe(self._client, topic)
         self.emit("clientGone", client_id)
 
     def _is_connection_id(self, sender):
@@ -390,7 +488,7 @@ class VrpcAgent(EventEmitter):
         """Subscribes the presence of a connection that holds something here"""
         if client_id in self._watched:
             return
-        await self._client.subscribe(f"{client_id}{_CLIENT_INFO}", qos=self.qos)
+        await self._subscribe([f"{client_id}{_CLIENT_INFO}"])
         self._watched.add(client_id)
         logger.info(f"Tracking lifetime of client: {client_id}")
 
@@ -423,18 +521,15 @@ class VrpcAgent(EventEmitter):
             class_name = data["className"]
             if kind == "register":
                 entry = VrpcAdapter._function_registry.get(class_name, {})
-                topics = [
-                    (f"{self.base_topic}/{class_name}/__static__/{function}", self.qos)
+                await self._subscribe(
+                    f"{self.base_topic}/{class_name}/__static__/{function}"
                     for function in entry.get("static_functions", [])
-                ]
-                if topics:
-                    await self._client.subscribe(topics)
+                )
             elif kind == "instanceNew":
-                topic = self._instance_topic(class_name, data["instance"])
-                await self._client.subscribe(topic, qos=self.qos)
+                await self._subscribe([self._instance_topic(class_name, data["instance"])])
             else:
                 topic = self._instance_topic(class_name, data["instance"])
-                await self._client.unsubscribe(topic)
+                await self._subscriptions.unsubscribe(self._client, topic)
             if not data.get("isIsolated") and class_name not in classes:
                 classes.append(class_name)
         return classes

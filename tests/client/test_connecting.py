@@ -328,3 +328,27 @@ async def test_a_client_comes_back_when_its_connection_was_cut(
     await in_thread(broker.quiet)
     again = [p for p in broker.all("subscribe") if p["connection"] == 2]
     assert "test/+/__agentInfo__" in [t for packet in again for t in packet["topics"]]
+
+
+async def test_a_subscription_the_broker_refuses_is_told_and_tried_again(
+    start_client, start_fake_broker
+):
+    # TR-7
+    broker = start_fake_broker()
+    broker.refuses = lambda topic: topic == "test/+/__agentInfo__"
+    client_errors = []
+    client = VrpcClient(domain="test", broker=broker.url)
+    client.on("error", client_errors.append)
+    try:
+        await client.connect()
+        assert len(client_errors) == 1
+        assert client_errors[0].topics == ["test/+/__agentInfo__"]
+        await eventually(
+            lambda: broker.subscribed().count("test/+/__agentInfo__") == 2,
+            "it to try again",
+            5,
+        )
+        again = [p for p in broker.all("subscribe") if "test/+/__agentInfo__" in p["topics"]]
+        assert again[1]["topics"] == ["test/+/__agentInfo__"]
+    finally:
+        await client.end()
