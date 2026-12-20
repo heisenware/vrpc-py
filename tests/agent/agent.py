@@ -3,8 +3,9 @@ The agent the tests talk to: classes that show one thing each, served from the
 command line as the program of a user would be.
 
 Environment:
-  TEST_CREATE  instances the program makes before it serves:
-               <class>:<instance>[,<class>:<instance>...]
+  TEST_CREATE           instances the program makes before it serves:
+                        <class>:<instance>[,<class>:<instance>...]
+  TEST_DISPOSE_TIMEOUT  how long an instance gets to give back what it holds
 """
 
 import asyncio
@@ -272,6 +273,68 @@ class Promises:
         threading.Thread(target=lambda: [handler(value), handler(value)]).start()
 
 
+CLOSED = []
+
+
+class Closed:
+    """Holds something it gives back when it is closed"""
+
+    def __init__(self, name):
+        self._name = name
+
+    def close(self):
+        CLOSED.append(self._name)
+
+
+class AsyncClosed:
+    """Gives back what it holds, which takes a while"""
+
+    def __init__(self, name, seconds=0.01):
+        self._name = name
+        self._seconds = seconds
+
+    def name(self):
+        return self._name
+
+    async def aclose(self):
+        await asyncio.sleep(self._seconds)
+        CLOSED.append(self._name)
+
+
+class Exited:
+    """Something to use in a with statement"""
+
+    def __init__(self, name):
+        self._name = name
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *error):
+        CLOSED.append(self._name)
+
+
+class Broken:
+    """Fails to give back what it holds"""
+
+    def close(self):
+        raise RuntimeError("cannot close")
+
+
+class Late:
+    """A class the program registers while its agent serves"""
+
+    def __init__(self, value=0):
+        self._value = value
+
+    def value(self):
+        return self._value
+
+    @staticmethod
+    def version():
+        return "late"
+
+
 class Slow:
     """Keeps the program busy"""
 
@@ -291,6 +354,30 @@ class Program:
         return True
 
     @staticmethod
+    def make(class_name, instance, *args):
+        """Makes an instance as a program does that knows no agent"""
+        VrpcAdapter.create(class_name, instance, list(args))
+        return True
+
+    @staticmethod
+    def register_instance(instance, value):
+        VrpcAdapter.register_instance(Calc(value), "Calc", instance)
+        return True
+
+    @staticmethod
+    def delete(instance):
+        return VrpcAdapter.delete(instance)
+
+    @staticmethod
+    def register_late():
+        VrpcAdapter.register(Late)
+        return True
+
+    @staticmethod
+    def closed():
+        return CLOSED
+
+    @staticmethod
     def end(unregister=False):
         asyncio.ensure_future(Program.agent.end(unregister))
         return True
@@ -305,6 +392,10 @@ for klass in (
     Derived,
     Documented,
     Promises,
+    Closed,
+    AsyncClosed,
+    Exited,
+    Broken,
     Slow,
     Program,
 ):
@@ -314,5 +405,7 @@ for klass in (
 if __name__ == "__main__":
     for entry in filter(None, os.environ.get("TEST_CREATE", "").split(",")):
         VrpcAdapter.create(*entry.split(":"))
+    if "TEST_DISPOSE_TIMEOUT" in os.environ:
+        VrpcAdapter.dispose_timeout = float(os.environ["TEST_DISPOSE_TIMEOUT"])
     Program.agent = VrpcAgent.from_commandline()
     asyncio.run(Program.agent.serve())

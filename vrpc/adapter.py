@@ -73,6 +73,8 @@ class VrpcAdapter:
     _pending = set()
     _listeners = {}
     _must_track_client = False
+    # How long a deleted instance gets to give back what it holds, in seconds
+    dispose_timeout = 10
     # Functions that should not be exposed via RPC
     _blacklist = {
         "__init__",
@@ -154,6 +156,12 @@ class VrpcAdapter:
     @classmethod
     def register_instance(cls, obj, class_name, instance, only_public=True, meta=None):
         member_functions, _ = cls._extract_functions(obj.__class__, only_public)
+        cls._check_instance_name(instance)
+        cls._check_class_name(class_name)
+        if instance == class_name:
+            raise ValueError(
+                f'Invalid instance name: "{instance}" is the name of its class'
+            )
 
         if class_name not in cls._function_registry:
             cls._function_registry[class_name] = {
@@ -164,13 +172,19 @@ class VrpcAdapter:
                 "schema": None,
                 "meta": cls._compose_meta({}, meta, member_functions),
             }
+            cls._emitter.emit("register", {"className": class_name})
 
         cls._instances[instance] = {
             "instance": obj,
             "class_name": class_name,
             "is_isolated": False,
+            "owner": None,
             "functions": member_functions,
         }
+        cls._emitter.emit(
+            "instanceNew",
+            {"className": class_name, "instance": instance, "isIsolated": False},
+        )
 
     @classmethod
     def create(cls, class_name, instance=None, args=None, is_isolated=False):
@@ -184,6 +198,11 @@ class VrpcAdapter:
 
     @classmethod
     def delete(cls, instance):
+        """
+        Deletes an instance, given by its name or as the object itself, and
+        returns whether there was one. What it holds it gives back through
+        aclose() or close(), or as the end of a with statement would.
+        """
         if isinstance(instance, str):
             return cls._delete(instance)
         elif isinstance(instance, object):
@@ -191,6 +210,19 @@ class VrpcAdapter:
                 if data["instance"] is instance:
                     return cls._delete(name)
         return False
+
+    @classmethod
+    def on(cls, event, listener):
+        """
+        Calls a function when something happens: 'create' ({className,
+        instance, isIsolated, args}), 'beforeDelete' and 'delete'
+        ({className, instance}), 'disposeFailed' ({instance, error})
+        """
+        cls._emitter.on(event, listener)
+
+    @classmethod
+    def off(cls, event, listener):
+        cls._emitter.remove_listener(event, listener)
 
     @classmethod
     def get_meta_data(cls, class_name):
@@ -238,8 +270,41 @@ class VrpcAdapter:
     # --- Private Registration & Parsing Implementation ---
 
     @classmethod
+    def _check_class_name(cls, class_name):
+        """A class under the name of an instance would take its requests (TOP-4)"""
+        if class_name in cls._instances:
+            raise ValueError(
+                f'Invalid class name: "{class_name}" is the name of an instance'
+            )
+
+    @classmethod
+    def _check_instance_name(cls, name):
+        """What a topic level can be, and no class of the same name (TOP-4)"""
+        if (
+            not isinstance(name, str)
+            or not name
+            or name == "__static__"
+            or any(character in name for character in "/+#*")
+        ):
+            raise ValueError(f"Invalid instance name: {json.dumps(name, default=str)}")
+        if name in cls._function_registry:
+            raise ValueError(
+                f"Invalid instance name: {json.dumps(name)} is the name of a class"
+            )
+
+    @classmethod
+    def _check_owner(cls, name, sender):
+        """An isolated instance serves the connection that created it (INST-3)"""
+        known = cls._instances.get(name)
+        if known and known["is_isolated"] and known["owner"] not in (None, sender):
+            raise PermissionError(
+                f"Instance '{name}' is isolated to another connection"
+            )
+
+    @classmethod
     def _register_class(cls, klass, only_public, with_new, schema, declared=None):
         class_name = klass.__name__
+        cls._check_class_name(class_name)
         member_functions, static_functions = cls._extract_functions(klass, only_public)
         static_functions += _RESERVED
 
@@ -255,6 +320,7 @@ class VrpcAdapter:
             "schema": schema,
             "meta": meta,
         }
+        cls._emitter.emit("register", {"className": class_name})
 
     @classmethod
     def _parse_docstrings(cls, klass):
@@ -399,39 +465,47 @@ class VrpcAdapter:
     def _handle_create(cls, json_obj, is_isolated):
         class_name = json_obj["c"]
         name = json_obj["a"][0] if json_obj["a"] else None
-        if not isinstance(name, str) or not name:
-            raise ValueError(f"Invalid instance name: {name}")
         args = json_obj["a"][1:]
-        if name not in cls._instances:
+        known = cls._instances.get(name) if isinstance(name, str) else None
+        if known:
+            # nothing is constructed for a name that exists (INST-4)
+            if known["is_isolated"] != is_isolated:
+                kind = "an isolated" if known["is_isolated"] else "a shared"
+                raise ValueError(f"Instance '{name}' exists as {kind} instance")
+            cls._check_owner(name, json_obj.get("s"))
+        else:
+            cls._check_instance_name(name)
             cls._instances[name] = {
                 "instance": cls._create(class_name, *args),
                 "class_name": class_name,
                 "is_isolated": is_isolated,
+                # who made it with a request; one the program made is nobody's
+                "owner": json_obj.get("s") if is_isolated else None,
                 # an instance is judged by the code that made it (AG-13)
                 "functions": cls._function_registry[class_name]["member_functions"],
             }
-            cls._emitter.emit(
-                "create",
-                {
-                    "className": class_name,
-                    "instance": name,
-                    "isIsolated": is_isolated,
-                    "args": args,
-                },
-            )
+            event = {"className": class_name, "instance": name, "isIsolated": is_isolated}
+            cls._emitter.emit("create", {**event, "args": args})
+            cls._emitter.emit("instanceNew", event)
         json_obj["r"] = name
         return cls._instances[name]["instance"]
 
     @classmethod
     def _handle_delete(cls, json_obj):
-        instance_name = json_obj["a"][0] if json_obj["a"] else None
-        if instance_name not in cls._instances:
+        name = json_obj["a"][0] if json_obj["a"] else None
+        known = cls._instances.get(name) if isinstance(name, str) else None
+        if not known:
             json_obj["r"] = False
             return
-        event = {"instance": instance_name, "className": json_obj["c"]}
-        cls._emitter.emit("beforeDelete", event)
-        json_obj["r"] = cls._delete(instance_name)
-        cls._emitter.emit("delete", event)
+        if known["class_name"] != json_obj["c"]:
+            raise ValueError(f"Instance '{name}' is not of class '{json_obj['c']}'")
+        cls._check_owner(name, json_obj.get("s"))
+        disposal = cls._remove(name)
+        if disposal is None:
+            json_obj["r"] = True
+        else:
+            # answered once the object gave back what it holds (INST-6)
+            cls._settle(json_obj, disposal)
 
     @classmethod
     def _handle_call(cls, json_obj):
@@ -449,6 +523,7 @@ class VrpcAdapter:
             target = entry["Klass"]
             listed = [f for f in entry["static_functions"] if f not in _RESERVED]
         elif context_name in cls._instances:
+            cls._check_owner(context_name, json_obj.get("s"))
             target = cls._instances[context_name]["instance"]
             listed = cls._instances[context_name]["functions"]
         else:
@@ -571,13 +646,69 @@ class VrpcAdapter:
 
     @classmethod
     def _delete(cls, instance_id):
+        """Deletes an instance and returns whether there was one"""
         if instance_id not in cls._instances:
             return False
+        disposal = cls._remove(instance_id)
+        if disposal is not None:
+            try:
+                task = asyncio.get_running_loop().create_task(disposal)
+                cls._pending.add(task)
+                task.add_done_callback(cls._pending.discard)
+            except RuntimeError:
+                # nobody runs an event loop: this is the place to wait
+                asyncio.run(disposal)
+        return True
+
+    @classmethod
+    def _remove(cls, instance_id):
+        """
+        Frees the name of an instance at once and has the object give back
+        what it holds. Returns what to await for that, if anything: its
+        result is True however it went, the instance is gone either way
+        (protocol, INST-6).
+        """
+        known = cls._instances[instance_id]
+        event = {"instance": instance_id, "className": known["class_name"]}
+        cls._emitter.emit("beforeDelete", event)
         # its listeners fall silent with it
         for event_id in list(cls._listeners.get(instance_id, {})):
             cls._release(instance_id, event_id, is_detached=True)
         del cls._instances[instance_id]
-        return True
+        cls._emitter.emit("delete", event)
+        cls._emitter.emit("instanceGone", {**event, "isIsolated": known["is_isolated"]})
+
+        def failed(error):
+            logger.warning(f"Instance '{instance_id}' could not be disposed: {error}")
+            cls._emitter.emit("disposeFailed", {"instance": instance_id, "error": error})
+
+        # What Python has to dispose of an object: closing it, or leaving the
+        # with statement it is made for
+        instance = known["instance"]
+        for name in ("aclose", "close", "__aexit__", "__exit__"):
+            dispose = getattr(instance, name, None)
+            if callable(dispose):
+                break
+        else:
+            return None
+        try:
+            result = dispose(None, None, None) if name.endswith("exit__") else dispose()
+        except Exception as e:
+            failed(e)
+            return None
+        if not cls._is_promise(result):
+            return None
+
+        async def disposed():
+            try:
+                await asyncio.wait_for(cls._awaitable(result), cls.dispose_timeout)
+            except asyncio.TimeoutError:
+                failed(TimeoutError(f"not done after {cls.dispose_timeout} s"))
+            except Exception as e:
+                failed(e)
+            return True
+
+        return disposed()
 
     # --- Promises ---
 

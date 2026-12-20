@@ -7,11 +7,10 @@ import logging
 import os
 import platform
 from argparse import ArgumentParser
-from collections import defaultdict
 from contextlib import suppress
+from functools import partial
 
 import aiomqtt
-from nanoid import generate as nanoid
 from pyee.asyncio import AsyncIOEventEmitter as EventEmitter
 
 from ._mqtt import (
@@ -28,6 +27,7 @@ logger = logging.getLogger(__name__)
 VRPC_PROTOCOL_VERSION = 3
 
 _CLIENT_INFO = "/__clientInfo__"
+_CREATES = ("__createShared__", "__createIsolated__")
 
 
 class VrpcAgent(EventEmitter):
@@ -82,10 +82,13 @@ class VrpcAgent(EventEmitter):
         self._tasks = set()
         self._is_ending = False
         self._unregister = False
-        self._isolated_instances = defaultdict(set)
-        self._shared_instances = defaultdict(set)
         # The connections whose presence the agent subscribes (AG-10)
         self._watched = set()
+        # What the adapter told that changes the topics or the class infos,
+        # and whether a request is at work that deals with it before its
+        # answer
+        self._changes = []
+        self._is_handling = False
 
         VrpcAdapter.on_callback(self._handle_vrpc_callback)
         self.on("error", lambda err: logger.debug(f"Agent error: {err}"))
@@ -149,6 +152,14 @@ class VrpcAgent(EventEmitter):
         self._is_ending = False
         self._loop = asyncio.get_running_loop()
         self._runner = asyncio.ensure_future(self._run())
+        # what the program registers, makes and deletes while the agent
+        # serves is served and announced as what requests make (AG-13)
+        listeners = {
+            kind: partial(self._handle_change, kind)
+            for kind in ("register", "instanceNew", "instanceGone")
+        }
+        for kind, listener in listeners.items():
+            VrpcAdapter.on(kind, listener)
         try:
             await self._runner
         except asyncio.CancelledError:
@@ -156,6 +167,9 @@ class VrpcAgent(EventEmitter):
             # that back, after the agent said that it is offline.
             if not self._is_ending:
                 raise
+        finally:
+            for kind, listener in listeners.items():
+                VrpcAdapter.off(kind, listener)
 
     async def end(self, unregister: bool = False):
         """
@@ -183,13 +197,9 @@ class VrpcAgent(EventEmitter):
         is_isolated: bool = False,
     ):
         """Creates a new instance locally and notifies clients."""
-        instance = instance or nanoid(size=8)
-        obj = VrpcAdapter.create(
+        return VrpcAdapter.create(
             class_name=class_name, instance=instance, args=args, is_isolated=is_isolated
         )
-        if self._client:
-            self._spawn(self._announce_instance(class_name, instance, is_isolated))
-        return obj
 
     # --- Connection ---
 
@@ -315,32 +325,20 @@ class VrpcAgent(EventEmitter):
         sender = json_obj.get("s")
         if not self._is_connection_id(sender):
             return
-        is_create = method in ("__createShared__", "__createIsolated__")
-        # the instance a create or a delete names, and what it was before
-        args = json_obj.get("a")
-        name = args[0] if isinstance(args, list) and args else None
-        known = VrpcAdapter._instances.get(name) if isinstance(name, str) else None
-
-        must_track = VrpcAdapter._call(json_obj)
+        self._is_handling = True
+        try:
+            must_track = VrpcAdapter._call(json_obj)
+        finally:
+            self._is_handling = False
         is_done = "e" not in json_obj
 
-        if must_track:
+        # A new instance takes requests before its creator learns of it, who
+        # calls it at once (INST-5). Who holds something here is watched:
+        # a subscription, an isolated instance (AG-10), as vrpc-js does also
+        # who made a shared one.
+        changed = await self._serve_changes()
+        if must_track or (is_done and method in _CREATES):
             await self._watch(sender)
-        if is_create and is_done:
-            # the instance takes requests before its creator learns of it,
-            # who calls it at once (INST-5)
-            await self._client.subscribe(
-                self._instance_topic(class_name, name), qos=self.qos
-            )
-            if not known:
-                await self._watch(sender)
-                is_isolated = VrpcAdapter._instances[name]["is_isolated"]
-                owned = self._isolated_instances if is_isolated else self._shared_instances
-                owned[sender].add(name)
-        is_deleted = method == "__delete__" and json_obj.get("r") is True
-        if is_deleted:
-            class_name = known["class_name"]
-            await self._forget_instance(class_name, name)
 
         # the result or the error, the request's id and the agent's version,
         # nothing of the request (MSG-6). What returned nothing has no result.
@@ -349,7 +347,7 @@ class VrpcAgent(EventEmitter):
             answer["r"] = json_obj["r"]
         answer.update(i=json_obj.get("i"), v=VRPC_PROTOCOL_VERSION)
         await self._client.publish(sender, VrpcAdapter._encode(answer), qos=self.qos)
-        if is_done and (method == "__createShared__" or is_deleted):
+        for class_name in changed:
             await self._publish_class_infos(class_name)
 
     async def _handle_client_info_message(self, topic, json_obj):
@@ -358,13 +356,17 @@ class VrpcAgent(EventEmitter):
         if json_obj.get("status") != "offline" or client_id not in self._watched:
             return
         logger.info(f"Client '{client_id}' went offline, cleaning up resources.")
-        # what the connection held goes with it (AG-11)
+        # what the connection held goes with it (AG-11, INST-7)
         VrpcAdapter._unregister_client(client_id)
-        for name in self._isolated_instances.pop(client_id, ()):
-            known = VrpcAdapter._instances.get(name)
-            if known and VrpcAdapter.delete(name):
-                await self._forget_instance(known["class_name"], name)
-        self._shared_instances.pop(client_id, None)
+        self._is_handling = True
+        try:
+            for name, known in list(VrpcAdapter._instances.items()):
+                if known["is_isolated"] and known["owner"] == client_id:
+                    VrpcAdapter._delete(name)
+        finally:
+            self._is_handling = False
+        for class_name in await self._serve_changes():
+            await self._publish_class_infos(class_name)
         self._watched.discard(client_id)
         await self._client.unsubscribe(topic)
         self.emit("clientGone", client_id)
@@ -389,20 +391,50 @@ class VrpcAgent(EventEmitter):
         self._watched.add(client_id)
         logger.info(f"Tracking lifetime of client: {client_id}")
 
-    async def _forget_instance(self, class_name, name):
-        """No request reaches an instance that is gone (INST-6)"""
-        for owned in (self._isolated_instances, self._shared_instances):
-            for names in owned.values():
-                names.discard(name)
-        await self._client.unsubscribe(self._instance_topic(class_name, name))
+    def _handle_change(self, kind, data):
+        """
+        Takes note of what the adapter tells: a class that is registered, an
+        instance that is new or gone, whoever made it so. A request deals
+        with it before its answer, everything else at once.
+        """
+        if not self._client:
+            # a connection subscribes and announces all there is
+            return
+        self._changes.append((kind, data))
+        if not self._is_handling:
+            self._schedule(self._apply_changes)
 
-    async def _announce_instance(self, class_name, name, is_isolated):
-        """An instance the program made itself is served as any other"""
-        await self._client.subscribe(
-            self._instance_topic(class_name, name), qos=self.qos
-        )
-        if not is_isolated:
+    async def _apply_changes(self):
+        for class_name in await self._serve_changes():
             await self._publish_class_infos(class_name)
+
+    async def _serve_changes(self):
+        """
+        Subscribes the topics of what is new and unsubscribes those of what
+        is gone (INST-5, INST-6). Returns the classes whose class info says
+        something else now, which is published once requests can arrive.
+        """
+        changes, self._changes = self._changes, []
+        classes = []
+        for kind, data in changes:
+            class_name = data["className"]
+            if kind == "register":
+                entry = VrpcAdapter._function_registry.get(class_name, {})
+                topics = [
+                    (f"{self.base_topic}/{class_name}/__static__/{function}", self.qos)
+                    for function in entry.get("static_functions", [])
+                ]
+                if topics:
+                    await self._client.subscribe(topics)
+            elif kind == "instanceNew":
+                topic = self._instance_topic(class_name, data["instance"])
+                await self._client.subscribe(topic, qos=self.qos)
+            else:
+                topic = self._instance_topic(class_name, data["instance"])
+                await self._client.unsubscribe(topic)
+            if not data.get("isIsolated") and class_name not in classes:
+                classes.append(class_name)
+        return classes
 
     def _handle_vrpc_callback(self, data: dict):
         """
@@ -435,6 +467,10 @@ class VrpcAgent(EventEmitter):
             notice = {"i": message.get("i"), "e": error, "v": VRPC_PROTOCOL_VERSION}
             payload = json.dumps(notice)
 
+        self._schedule(partial(self._publish, topic, payload))
+
+    def _schedule(self, function):
+        """Runs a coroutine function in the loop of the agent, from any thread"""
         try:
             running = asyncio.get_running_loop()
         except RuntimeError:
@@ -442,11 +478,9 @@ class VrpcAgent(EventEmitter):
         if not self._loop or self._loop.is_closed():
             return
         if running is self._loop:
-            self._spawn(self._publish(topic, payload))
+            self._spawn(function())
         else:
-            self._loop.call_soon_threadsafe(
-                lambda: self._spawn(self._publish(topic, payload))
-            )
+            self._loop.call_soon_threadsafe(lambda: self._spawn(function()))
 
     async def _publish(self, topic, payload):
         if not self._client:

@@ -15,6 +15,10 @@ CLASSES = [
     "Derived",
     "Documented",
     "Promises",
+    "Closed",
+    "AsyncClosed",
+    "Exited",
+    "Broken",
     "Slow",
     "Program",
 ]

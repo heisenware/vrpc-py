@@ -63,7 +63,8 @@ async def test_an_isolated_instance_is_gone_when_its_client_ends(
     client = await start_client(knows=agent, agent=agent.name)
     calc = await client.create("Calc", is_isolated=True)
     target = f"Calc/{calc.vrpc_instance_id}/value"
-    assert await in_thread(connection.call, agent, target) == 0
+    assert await calc.value() == 0
+    assert not await in_thread(connection.is_gone, agent, target)
     await client.end()
     for _ in range(100):
         if await in_thread(connection.is_gone, agent, target):

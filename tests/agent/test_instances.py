@@ -1,5 +1,7 @@
 """Creating and deleting instances (protocol, section 10)"""
 
+import json
+
 import pytest
 
 from tests.harness import PROTOCOL, error_message, unique, until
@@ -83,6 +85,192 @@ def test_an_instance_that_could_not_be_constructed_does_not_exist(agent, connect
 def test_a_create_without_a_name_is_answered_with_an_error(agent, connection):
     answer = connection.request(agent, "Calc/__createShared__", [])
     assert error_message(answer)
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["a/b", "a+b", "a#b", "a*b", "", "__static__", 5, None, ["x"], {"a": 1}, True],
+    ids=repr,
+)
+def test_a_name_that_cannot_name_an_instance_is_refused(agent, connection, name):
+    # TOP-4, INST-2
+    answer = connection.request(agent, "Calc/__createShared__", [name])
+    assert error_message(answer) == f"Invalid instance name: {json.dumps(name)}"
+    answer = connection.request(agent, "Calc/__createIsolated__", [name])
+    assert error_message(answer) == f"Invalid instance name: {json.dumps(name)}"
+
+
+@pytest.mark.parametrize("name", ["Calc", "Signal"])
+def test_the_name_of_a_class_is_no_name_for_an_instance(agent, connection, name):
+    # TOP-4: a request names its context by one topic level
+    answer = connection.request(agent, "Calc/__createShared__", [name])
+    assert error_message(answer) == (
+        f'Invalid instance name: "{name}" is the name of a class'
+    )
+    assert connection.call(agent, "Calc/version") == "1.0"
+
+
+def test_an_isolated_instance_refuses_every_connection_but_its_owner(
+    agent, connection, other
+):
+    # INST-3
+    name = connection.create(agent, "Calc", 4, is_isolated=True)
+    refusal = f"Instance '{name}' is isolated to another connection"
+    for target, args in (
+        (f"Calc/{name}/value", []),
+        (f"Calc/{name}/add", [1]),
+        (f"Calc/{name}/doesNotExist", []),
+        ("Calc/__delete__", [name]),
+        ("Calc/__createIsolated__", [name]),
+    ):
+        assert error_message(other.request(agent, target, args)) == refusal
+    assert connection.call(agent, f"Calc/{name}/value") == 4
+
+
+def test_creating_its_isolated_instance_again_answers_the_owner_its_name(
+    agent, connection
+):
+    # INST-4
+    name = connection.create(agent, "Calc", 4, is_isolated=True)
+    assert connection.call(agent, "Calc/__createIsolated__", [name, 9]) == name
+    assert connection.call(agent, f"Calc/{name}/value") == 4
+
+
+def test_a_create_of_the_other_kind_is_refused(agent, connection):
+    # INST-4
+    shared = connection.create(agent, "Calc")
+    isolated = connection.create(agent, "Calc", is_isolated=True)
+    answer = connection.request(agent, "Calc/__createIsolated__", [shared])
+    assert error_message(answer) == f"Instance '{shared}' exists as a shared instance"
+    answer = connection.request(agent, "Calc/__createShared__", [isolated])
+    assert error_message(answer) == (
+        f"Instance '{isolated}' exists as an isolated instance"
+    )
+
+
+def test_a_create_under_another_class_constructs_nothing(agent, connection):
+    name = connection.create(agent, "Calc", 4)
+    assert connection.call(agent, "Signal/__createShared__", [name]) == name
+    assert connection.call(agent, f"Calc/{name}/value") == 4
+    assert name not in connection.class_info(agent, "Signal")["instances"]
+
+
+def test_a_delete_names_the_class_of_the_instance(agent, connection):
+    # INST-6
+    name = connection.create(agent, "Calc", 4)
+    answer = connection.request(agent, "Signal/__delete__", [name])
+    assert error_message(answer) == f"Instance '{name}' is not of class 'Signal'"
+    assert connection.call(agent, f"Calc/{name}/value") == 4
+
+
+@pytest.mark.parametrize("args", [[], [5], [None], [["x"]]], ids=repr)
+def test_a_delete_that_names_no_instance_answers_false(agent, connection, args):
+    assert connection.call(agent, "Calc/__delete__", args) is False
+
+
+@pytest.mark.parametrize("class_name", ["Closed", "Exited"])
+def test_a_deleted_instance_gives_back_what_it_holds(agent, connection, class_name):
+    # INST-6: through close(), or as the end of a with statement would
+    held, name = unique("held"), unique("closed")
+    connection.create(agent, class_name, held, name=name)
+    assert held not in connection.call(agent, "Program/closed")
+    assert connection.request(agent, f"{class_name}/__delete__", [name])["r"] is True
+    assert held in connection.call(agent, "Program/closed")
+
+
+def test_a_delete_that_takes_time_is_answered_as_a_promise(agent, connection):
+    # INST-6: aclose() is awaited
+    held, name = unique("held"), unique("closed")
+    connection.create(agent, "AsyncClosed", held, 0.2, name=name)
+    first = connection.request(agent, "AsyncClosed/__delete__", [name])
+    assert first["r"].startswith("__p__")
+    assert held not in connection.call(agent, "Program/closed")
+    assert connection.answer(first["r"], "the second answer")["r"] is True
+    assert held in connection.call(agent, "Program/closed")
+
+
+def test_the_name_of_a_deleted_instance_is_free_at_once(agent, connection):
+    # INST-6: also while the old object still gives back what it holds
+    name = unique("closed")
+    connection.create(agent, "AsyncClosed", "old", 0.5, name=name)
+    pending = connection.request(agent, "AsyncClosed/__delete__", [name])["r"]
+    connection.create(agent, "AsyncClosed", "new", name=name)
+    assert connection.call(agent, f"AsyncClosed/{name}/name") == "new"
+    assert connection.answer(pending, "the second answer")["r"] is True
+    assert connection.call(agent, f"AsyncClosed/{name}/name") == "new"
+
+
+def test_a_delete_is_answered_with_true_also_when_closing_fails(agent, connection):
+    # INST-6: the instance is gone either way
+    name = connection.create(agent, "Broken")
+    assert connection.call(agent, "Broken/__delete__", [name]) is True
+    assert connection.is_gone(agent, f"Broken/{name}/close")
+    assert agent.is_running
+
+
+def test_a_delete_is_answered_with_true_also_when_closing_never_ends(
+    start_agent, connection
+):
+    agent = start_agent(env={"TEST_DISPOSE_TIMEOUT": "0.3"})
+    name = connection.create(agent, "AsyncClosed", "stuck", 60)
+    assert connection.call(agent, "AsyncClosed/__delete__", [name], timeout=3) is True
+
+
+def test_the_instances_of_a_connection_that_left_give_back_what_they_hold(
+    agent, connect, connection
+):
+    # INST-7
+    owner, held = connect(), unique("held")
+    owner.create(agent, "Closed", held, is_isolated=True)
+    owner.end()
+    until(lambda: held in connection.call(agent, "Program/closed"), "it to close", 3)
+
+
+def test_an_instance_the_program_makes_through_the_adapter_is_served(
+    agent, connection
+):
+    # INST-5 holds for it as for one a request made
+    name = unique("made")
+    connection.call(agent, "Program/make", ["Calc", name, 9])
+    connection.class_info(agent, "Calc", lists(name))
+    assert connection.call(agent, f"Calc/{name}/value", timeout=2) == 9
+
+
+def test_an_instance_the_program_registers_while_it_serves_is_served(
+    agent, connection
+):
+    name = unique("registered")
+    connection.call(agent, "Program/register_instance", [name, 7])
+    connection.class_info(agent, "Calc", lists(name))
+    assert connection.call(agent, f"Calc/{name}/add", [1], timeout=2) == 8
+
+
+def test_an_instance_the_program_deletes_is_gone(agent, connection):
+    # INST-6 holds for it as for one a request deleted
+    held, name = unique("held"), unique("closed")
+    connection.create(agent, "Closed", held, name=name)
+    connection.class_info(agent, "Closed", lists(name))
+    assert connection.call(agent, "Program/delete", [name]) is True
+    connection.class_info(agent, "Closed", lambda info: name not in info["instances"])
+    assert connection.is_gone(agent, f"Closed/{name}/close")
+    assert held in connection.call(agent, "Program/closed")
+    assert connection.call(agent, "Program/delete", [name]) is False
+
+
+def test_a_class_the_program_registers_while_it_serves_is_offered(
+    start_agent, connect
+):
+    # AG-13
+    agent = start_agent()
+    watcher = connect()
+    watcher.subscribe(f"{agent.topic}/Late/__classInfoConcise__")
+    watcher.call(agent, "Program/register_late")
+    info = watcher.class_info(agent, "Late")
+    assert info["memberFunctions"] == ["value"]
+    assert "version" in info["staticFunctions"]
+    assert watcher.call(agent, "Late/version", timeout=2) == "late"
+    name = watcher.create(agent, "Late", 3)
+    assert watcher.call(agent, f"Late/{name}/value") == 3
 
 
 def test_an_instance_takes_requests_before_its_creation_is_answered(

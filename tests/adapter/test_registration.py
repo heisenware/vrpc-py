@@ -180,6 +180,58 @@ def test_an_instance_is_deleted_by_the_object_itself():
     assert VrpcAdapter.delete(made) is False
 
 
+@pytest.mark.parametrize("name", ["a/b", "a+b", "a#b", "a*b", "__static__", 5])
+def test_a_name_that_cannot_name_an_instance_is_refused(name):
+    # TOP-4
+    VrpcAdapter.register(Counted)
+    with pytest.raises(ValueError, match="Invalid instance name"):
+        VrpcAdapter.create("Counted", name)
+    with pytest.raises(ValueError, match="Invalid instance name"):
+        VrpcAdapter.register_instance(Counted(), "Counted", name)
+    assert VrpcAdapter.get_available_instances("Counted") == []
+
+
+def test_an_instance_is_not_named_like_a_class_nor_a_class_like_an_instance():
+    # TOP-4: a request names its context by one topic level
+    VrpcAdapter.register(Counted)
+    with pytest.raises(ValueError, match='"Counted" is the name of a class'):
+        VrpcAdapter.create("Counted", "Counted")
+    VrpcAdapter.create("Counted", "Silent")
+    with pytest.raises(ValueError, match="Silent"):
+        VrpcAdapter.register(Silent)
+    assert VrpcAdapter.get_available_classes() == ["Counted"]
+
+
+def test_an_instance_that_is_deleted_gives_back_what_it_holds():
+    class Held:
+        closed = 0
+
+        def close(self):
+            Held.closed += 1
+
+    VrpcAdapter.register(Held)
+    VrpcAdapter.create("Held", "held")
+    assert VrpcAdapter.delete("held") is True
+    assert Held.closed == 1
+
+
+def test_the_program_is_told_what_is_created_and_deleted():
+    told = []
+    for event in ("create", "beforeDelete", "delete"):
+        VrpcAdapter.on(event, lambda data, event=event: told.append((event, data)))
+    VrpcAdapter.register(Counted)
+    VrpcAdapter.create("Counted", "mine", [4])
+    VrpcAdapter.delete("mine")
+    assert told == [
+        (
+            "create",
+            {"className": "Counted", "instance": "mine", "isIsolated": False, "args": [4]},
+        ),
+        ("beforeDelete", {"instance": "mine", "className": "Counted"}),
+        ("delete", {"instance": "mine", "className": "Counted"}),
+    ]
+
+
 def test_plugins_register_themselves_when_their_path_is_added():
     VrpcAdapter.add_plugin_path(f"{FIXTURES}/plugins")
     assert VrpcAdapter.get_available_classes() == ["PluginOne", "PluginTwo"]

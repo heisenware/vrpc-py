@@ -753,15 +753,11 @@ class Connection:
 
     def is_gone(self, agent, target):
         """
-        Whether no instance answers a request any more: it stays without an
-        answer, or the agent says so
+        Whether an instance is gone: no request reaches it any more (INST-6)
 
         :param target: <class>/<instance>/<function>
         """
-        i = self.send(agent, target)
-        self.call(agent, agent.sync)
-        answer = next((a for a in self.answers() if a and a.get("i") == i), None)
-        return answer is None or bool(error_message(answer))
+        return self.is_unanswered(self.send(agent, target), agent)
 
     def settle(self, agent):
         """
