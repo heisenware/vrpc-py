@@ -361,10 +361,12 @@ def test_arguments_that_are_no_list_are_answered_with_an_error(
     assert error_message(answer) == "The arguments of a request must be an array"
 
 
-def test_a_number_json_does_not_know_is_answered_with_an_error(agent, connection):
-    # infinity: what Python would write for it, no other language reads
+def test_a_number_json_does_not_know_travels_as_null(agent, connection):
+    # as vrpc-js writes it: infinity, which Python would write as a word no
+    # other language reads
     answer = connection.request(agent, "Calc/multiply", [1e308, 10], timeout=2)
-    assert "cannot be encoded as JSON" in error_message(answer)
+    assert "e" not in answer
+    assert answer.get("r") is None
 
 
 @pytest.mark.parametrize(

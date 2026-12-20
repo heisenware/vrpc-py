@@ -1,6 +1,7 @@
 """What a program registers with the adapter, and what the adapter knows of it"""
 
 import json
+import os
 
 import pytest
 
@@ -10,7 +11,8 @@ from vrpc import VrpcAdapter
 
 pytestmark = pytest.mark.usefixtures("clean_adapter")
 
-FIXTURES = "tests/adapter/fixtures"
+# (a path is meant from where the file is that names it)
+FIXTURES = "fixtures"
 
 
 class Counted:
@@ -31,9 +33,17 @@ class Picky:
 
 
 def test_registered_classes_are_available_in_order():
+    # that of their registration, as the class infos list them
     for klass in (Silent, Counted, Rest):
         VrpcAdapter.register(klass)
-    assert VrpcAdapter.get_available_classes() == ["Counted", "Rest", "Silent"]
+    assert VrpcAdapter.get_available_classes() == ["Silent", "Counted", "Rest"]
+
+
+def test_instances_are_available_in_the_order_they_were_made():
+    VrpcAdapter.register(Counted)
+    for name in ("b", "a", "c"):
+        VrpcAdapter.create("Counted", name)
+    assert VrpcAdapter.get_available_instances("Counted") == ["b", "a", "c"]
 
 
 def test_registering_a_class_twice_registers_it_once():
@@ -215,37 +225,134 @@ def test_an_instance_that_is_deleted_gives_back_what_it_holds():
     assert Held.closed == 1
 
 
-def test_the_program_is_told_what_is_created_and_deleted():
+EVENTS = ("register", "create", "instanceNew", "beforeDelete", "delete", "instanceGone")
+
+
+def told_of(events=EVENTS):
     told = []
-    for event in ("create", "beforeDelete", "delete"):
+    for event in events:
         VrpcAdapter.on(event, lambda data, event=event: told.append((event, data)))
+    return told
+
+
+def test_the_program_is_told_what_it_creates_and_deletes():
+    told = told_of()
     VrpcAdapter.register(Counted)
     VrpcAdapter.create("Counted", "mine", [4])
     VrpcAdapter.delete("mine")
+    instance = {
+        "className": "Counted",
+        "instance": "mine",
+        "isIsolated": False,
+        "owner": None,
+    }
+    # (beforeDelete and delete are about requests)
     assert told == [
+        ("register", {"className": "Counted"}),
         (
             "create",
             {"className": "Counted", "instance": "mine", "isIsolated": False, "args": [4]},
         ),
-        ("beforeDelete", {"instance": "mine", "className": "Counted"}),
-        ("delete", {"instance": "mine", "className": "Counted"}),
+        ("instanceNew", instance),
+        ("instanceGone", instance),
     ]
+
+
+def test_the_program_is_told_what_requests_create_and_delete():
+    VrpcAdapter.register(Counted)
+    told = told_of()
+    sender = "test/me/secret"
+    VrpcAdapter._call(
+        {"c": "Counted", "f": "__createIsolated__", "a": ["theirs"], "s": sender}
+    )
+    VrpcAdapter._call({"c": "Counted", "f": "__delete__", "a": ["theirs"], "s": sender})
+    instance = {
+        "className": "Counted",
+        "instance": "theirs",
+        "isIsolated": True,
+        # who it belongs to
+        "owner": sender,
+    }
+    named = {"instance": "theirs", "className": "Counted"}
+    assert [event for event, _ in told] == [
+        "create",
+        "instanceNew",
+        "beforeDelete",
+        "instanceGone",
+        "delete",
+    ]
+    assert told[1] == ("instanceNew", instance)
+    assert told[2] == ("beforeDelete", named)
+    assert told[3] == ("instanceGone", instance)
+    assert told[4] == ("delete", named)
+
+
+def test_a_request_to_delete_what_is_not_there_is_told_as_well():
+    # as vrpc-js does: somebody asked for it
+    VrpcAdapter.register(Counted)
+    told = told_of()
+    request = {"c": "Counted", "f": "__delete__", "a": ["ghost"], "s": "test/me/secret"}
+    VrpcAdapter._call(request)
+    assert request["r"] is False
+    named = {"instance": "ghost", "className": "Counted"}
+    assert told == [("beforeDelete", named), ("delete", named)]
+
+
+def test_an_instance_a_listener_of_create_deletes_is_told_of_no_further():
+    # a listener may refuse an instance: told is what stays
+    VrpcAdapter.register(Counted)
+    told = told_of()
+    VrpcAdapter.once("create", lambda data: VrpcAdapter.delete(data["instance"]))
+    request = {"c": "Counted", "f": "__createShared__", "a": ["refused"], "s": "test/me/s"}
+    VrpcAdapter._call(request)
+    assert request["r"] == "refused"
+    assert [event for event, _ in told] == ["create"]
+    assert VrpcAdapter.get_available_instances("Counted") == []
+
+
+def test_the_adapter_takes_listeners_once_and_gives_them_all_back():
+    VrpcAdapter.register(Counted)
+    told = []
+    VrpcAdapter.once("create", told.append)
+    VrpcAdapter.on("instanceNew", told.append)
+    VrpcAdapter.create("Counted", "one")
+    VrpcAdapter.remove_all_listeners("instanceNew")
+    VrpcAdapter.create("Counted", "two")
+    assert [data["instance"] for data in told] == ["one", "one"]
 
 
 def test_plugins_register_themselves_when_their_path_is_added():
     VrpcAdapter.add_plugin_path(f"{FIXTURES}/plugins")
-    assert VrpcAdapter.get_available_classes() == ["PluginOne", "PluginTwo"]
+    assert sorted(VrpcAdapter.get_available_classes()) == ["PluginOne", "PluginTwo"]
     assert VrpcAdapter.create("PluginTwo", "two").which() == "two"
 
 
 def test_a_plugin_path_is_searched_as_deep_as_it_is_told():
-    VrpcAdapter.add_plugin_path(f"{FIXTURES}/plugins", max_level=1)
+    # as vrpc-js does: 0 is the directory alone
+    VrpcAdapter.add_plugin_path(f"{FIXTURES}/plugins", max_level=0)
     assert VrpcAdapter.get_available_classes() == ["PluginOne"]
 
 
-def test_a_plugin_path_that_does_not_exist_harms_nobody():
-    VrpcAdapter.add_plugin_path(f"{FIXTURES}/doesNotExist")
-    assert VrpcAdapter.get_available_classes() == []
+def test_a_plugin_path_may_be_absolute():
+    here = os.path.dirname(os.path.abspath(__file__))
+    VrpcAdapter.add_plugin_path(os.path.join(here, FIXTURES, "plugins"), max_level=0)
+    assert VrpcAdapter.get_available_classes() == ["PluginOne"]
+
+
+def test_a_plugin_path_that_does_not_exist_is_an_error():
+    with pytest.raises(FileNotFoundError, match="doesNotExist"):
+        VrpcAdapter.add_plugin_path(f"{FIXTURES}/doesNotExist")
+
+
+def test_a_plugin_that_cannot_be_loaded_is_an_error():
+    # as vrpc-js does: what it raises is whose who added the path
+    with pytest.raises(RuntimeError, match="this plugin is broken"):
+        VrpcAdapter.add_plugin_path(f"{FIXTURES}/unloadable")
+
+
+def test_a_path_that_names_no_file_is_an_error():
+    with pytest.raises(FileNotFoundError, match="Nothing.py"):
+        VrpcAdapter.register(f"{FIXTURES}/Nothing")
 
 
 def test_a_class_without_docstrings_has_no_meta_data():
@@ -278,14 +385,14 @@ def test_the_meta_data_of_a_function_describes_it():
                 "optional": False,
                 "description": "the new size",
                 "type": "int",
-                "default": None,
             },
             {
                 "name": "force",
                 "optional": True,
                 "description": "whether to shrink as well",
                 "type": "bool",
-                "default": "False",
+                # as the code has it, and only where there is one (16.3)
+                "defaultValue": "False",
             },
         ],
         "ret": {"description": "the size it had", "type": "int"},
@@ -305,7 +412,7 @@ def test_a_parameter_nobody_gave_a_type_has_none():
     VrpcAdapter.register(Rest)
     param = VrpcAdapter.get_meta_data("Rest")["plain"]["params"][0]
     assert param["name"] == "value"
-    assert param["type"] is None
+    assert param["type"] == ""
 
 
 def test_a_type_comes_from_the_docstring_where_no_annotation_gives_it():
@@ -327,10 +434,10 @@ def test_the_constructor_is_documented_as_the_creation_of_an_instance():
         "optional": False,
         "description": "Name of the instance to be created",
         "type": "string",
-        "default": None,
     }
     assert [param["optional"] for param in created["params"]] == [False, False, True]
-    assert created["params"][2]["default"] == "3"
+    assert "defaultValue" not in created["params"][1]
+    assert created["params"][2]["defaultValue"] == "3"
 
 
 def test_a_static_function_is_documented_as_well():
@@ -460,8 +567,7 @@ def test_a_list_that_cannot_be_right_fails_the_registration(lists, message):
 
 def test_a_registered_instance_is_offered_in_part_as_well():
     VrpcAdapter.register_instance(Part(), "Part", "part", include=["read"])
-    assert published("Part") == (["read"], [], [])
-    assert VrpcAdapter._instances["part"]["functions"] == ["read"]
+    assert published("Part") == (["read"], [], ["read"])
     with pytest.raises(ValueError, match="no request makes or deletes"):
         VrpcAdapter.register_instance(Part(), "Other", "other", include=["@create"])
 
@@ -506,7 +612,29 @@ def test_what_is_no_schema_fails_the_registration():
     assert VrpcAdapter.get_available_classes() == []
 
 
-def test_with_new_is_taken_and_means_nothing():
+def test_a_default_value_is_given_as_the_code_has_it():
+    class Defaults:
+        def take(self, name="none", ratio=0.5, items=None, flag=True):
+            """
+            Takes things
+
+            :param name: a name
+            :param ratio: a ratio
+            :param items: some items
+            :param flag: a flag
+            """
+
+    VrpcAdapter.register(Defaults)
+    params = VrpcAdapter.get_meta_data("Defaults")["take"]["params"]
+    assert [param["defaultValue"] for param in params] == [
+        "'none'",
+        "0.5",
+        "None",
+        "True",
+    ]
+
+
+def test_with_new_is_no_option():
     # what JavaScript needs to tell a class from a function, Python does not
-    VrpcAdapter.register(Part, True, False)
-    assert VrpcAdapter.create("Part", "part").options is None
+    with pytest.raises(TypeError):
+        VrpcAdapter.register(Part, with_new=True)

@@ -3,9 +3,11 @@
 # The protocol's own functions answer for themselves (protocol, section
 # 16.3): a class neither lists all of them nor declares them
 _PROTOCOL = {
-    # the caller's own subscriptions, and a listing
+    # the caller's own subscriptions, a listing, and the caller's answer to
+    # a probe (section 8.3)
     "__unsubscribe__": True,
     "__registrations__": True,
+    "__present__": True,
     # instance lifecycle, and an end every subscriber is told of
     "__createShared__": False,
     "__createIsolated__": False,
@@ -22,8 +24,9 @@ def nosideeffects(class_info, function_name):
     """
     Whether a function's class declares it free of side effects: calling
     it changes nothing another caller, a device or storage could observe
-    afterwards. The protocol's own functions answer by the protocol, every
-    other function by `nosideeffects` in its meta data. A function the
+    afterwards. The protocol's own functions answer by the protocol, with or
+    without a class info, every other function by `nosideeffects` in its
+    meta data. A function the
     class does not list, or does not declare, has side effects. A name an
     agent lists overloads of (`<function>-<type>:<type>`, section 16.2) is
     free of side effects only when every overload is declared.
@@ -34,10 +37,13 @@ def nosideeffects(class_info, function_name):
     :returns: True when the function is declared free of side effects
     :nosideeffects:
     """
-    if not class_info or not isinstance(function_name, str):
+    if not isinstance(function_name, str):
         return False
+    # with or without a class info
     if function_name in _PROTOCOL:
         return _PROTOCOL[function_name]
+    if not class_info:
+        return False
     # a listed name before its first `-` is the function (section 16.2)
     listed = [
         name

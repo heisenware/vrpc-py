@@ -91,8 +91,9 @@ async def test_an_instance_is_found_with_agent_and_class_given(
 
 async def test_an_instance_that_does_not_exist_is_not_found(start_client, agent):
     client = await start_client(knows=agent, timeout=1)
-    with pytest.raises(ValueError, match="nobody"):
+    with pytest.raises(LookupError) as failure:
         await client.get_instance("nobody")
+    assert str(failure.value) == "Could not find instance: nobody (> 1 s)"
 
 
 async def test_two_clients_reach_the_same_instance(start_client, agent):
@@ -126,23 +127,89 @@ async def test_a_deleted_instance_is_no_longer_found(start_client, agent):
     await client.delete(name)
     # the class info tells it, a moment after the delete was answered
     await eventually(lambda: name in gone, "the instance to be gone")
-    with pytest.raises(ValueError):
+    with pytest.raises(LookupError):
         await client.get_instance(name)
+
+
+async def test_what_a_client_deleted_is_gone_for_it_at_once(start_client, agent):
+    # the answer and the class info travel on different topics, and a broker
+    # need not keep their order
+    client = await start_client(knows=agent, agent=agent.name)
+    calc = await client.create("Calc")
+    name = calc.vrpc_instance_id
+    await eventually(lambda: name in client.get_available_instances("Calc"), "it")
+    gone = []
+    client.on("instanceGone", lambda names, where: gone.append((names, where)))
+    assert await client.delete(name) is True
+    assert name not in client.get_available_instances("Calc")
+    where = {"domain": "test", "agent": agent.name, "className": "Calc"}
+    assert gone == [([name], where)]
+    with pytest.raises(LookupError):
+        await client.get_instance(name, no_wait=True)
 
 
 async def test_deleting_an_instance_that_does_not_exist_fails(start_client, agent):
     client = await start_client(knows=agent, timeout=1)
-    with pytest.raises(ValueError, match="nobody"):
+    with pytest.raises(LookupError, match="Could not find instance: nobody"):
         await client.delete("nobody")
+    # as vrpc-js does: also when it is told where to look
+    with pytest.raises(LookupError, match="Could not find instance: nobody"):
+        await client.delete("nobody", agent=agent.name, class_name="Calc")
 
 
-async def test_deleting_with_agent_and_class_given_needs_no_search(client, agent):
+async def test_an_instance_is_deleted_where_the_client_is_told_to(client, agent):
     calc = await client.create("Calc")
     deleted = await client.delete(
         calc.vrpc_instance_id, agent=agent.name, class_name="Calc"
     )
     assert deleted is True
-    assert await client.delete("nobody", agent=agent.name, class_name="Calc") is False
+
+
+async def test_an_instance_of_an_agent_that_is_offline_is_not_found(
+    start_client, start_agent
+):
+    agent = start_agent()
+    client = await start_client(knows=agent, agent=agent.name, timeout=1)
+    calc = await client.create("Calc", instance=unique("left"))
+    await eventually(
+        lambda: calc.vrpc_instance_id in client.get_available_instances("Calc"), "it"
+    )
+    agent.kill()
+    await eventually(lambda: not client.get_available_agents(), "it to go", 5)
+    with pytest.raises(LookupError) as failure:
+        await client.get_instance(calc.vrpc_instance_id)
+    # and the client says why, as far as it can tell
+    assert str(failure.value) == (
+        f"Could not find instance: {calc.vrpc_instance_id} (> 1 s):"
+        f' agent "{agent.name}" lists it and is offline'
+    )
+
+
+async def test_an_isolated_instance_is_found_by_the_client_that_created_it(
+    start_client, agent
+):
+    # no class info lists it: its creator remembers it
+    client = await start_client(knows=agent, agent=agent.name, timeout=1)
+    other = await start_client(knows=agent, agent=agent.name, timeout=1)
+    name = unique("own")
+    await client.create("Calc", instance=name, args=[4], is_isolated=True)
+    mine = await client.get_instance(name)
+    assert await mine.value() == 4
+    with pytest.raises(LookupError):
+        await other.get_instance(name)
+    assert await client.delete(name) is True
+    with pytest.raises(LookupError):
+        await client.get_instance(name)
+
+
+async def test_a_kept_proxy_is_given_for_its_agent_and_class_only(client, agent):
+    # instance names are unique per agent only
+    calc = await client.create("Calc", cache_proxy=True)
+    name = calc.vrpc_instance_id
+    assert await client.get_instance(name) is calc
+    assert await client.get_instance(name, agent=agent.name, class_name="Calc") is calc
+    with pytest.raises(LookupError):
+        await client.get_instance(name, class_name="Signal", no_wait=True)
 
 
 async def test_call_all_gives_one_result_per_instance(start_client, start_agent):
@@ -200,9 +267,10 @@ async def test_an_instance_the_client_has_not_heard_of_fails_at_once_if_asked_so
 ):
     client = await start_client(knows=agent, timeout=10)
     started = asyncio.get_running_loop().time()
-    with pytest.raises(ValueError, match="nobody"):
+    with pytest.raises(LookupError) as failure:
         await client.get_instance("nobody", no_wait=True)
-    with pytest.raises(ValueError, match="nobody"):
+    assert str(failure.value) == "Could not find instance: nobody"
+    with pytest.raises(LookupError, match="Could not find instance: nobody"):
         await client.delete("nobody", no_wait=True)
     assert asyncio.get_running_loop().time() - started < 1
 
@@ -227,7 +295,7 @@ async def test_the_instances_a_selection_names_are_called(start_client, start_ag
 
 @pytest.mark.parametrize("selection", ["", [], ["a", ""], 5, ["a", 5]], ids=repr)
 async def test_what_is_no_selection_is_refused(client, selection):
-    with pytest.raises(ValueError, match="Invalid selection"):
+    with pytest.raises(ValueError, match="Invalid instances: .* \\(a name pattern"):
         await client.call_all("Calc", "value", instances=selection)
 
 
@@ -275,7 +343,8 @@ async def test_an_agent_that_fails_as_a_whole_fails_for_its_instances(
     )
     results = await client.call_all("Calc", "doesNotExist", agent="*")
     assert sorted(entry["id"] for entry in results) == ["calc-0", "calc-1"]
-    assert all(
-        entry["err"] == {"message": "Could not find function: doesNotExist"}
-        for entry in results
+    # in the words of the call that failed
+    assert sorted(entry["err"]["message"] for entry in results) == sorted(
+        f"[vrpc {agent.name}-Calc-doesNotExist]: Could not find function: doesNotExist"
+        for agent in agents
     )

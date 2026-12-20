@@ -1,31 +1,34 @@
 # vrpc/client.py
 
 import asyncio
-import hashlib
 import json
 import logging
 import os
 import platform
 import re
-from collections import defaultdict
+import sys
+import uuid
+import weakref
+from collections import defaultdict, namedtuple
 from contextlib import suppress
 
 import aiomqtt
 from nanoid import generate as nanoid
 from pyee.asyncio import AsyncIOEventEmitter as EventEmitter
 
-from . import _pattern
+from . import _json, _pattern
+from ._function_list import PROTOCOL as _CLASS_PROTOCOL
 from ._mqtt import (
     KEEPALIVE,
-    RECONNECT_PERIOD,
+    Backoff,
     Subscriptions,
     connection_options,
-    is_refusal,
-    next_delay,
+    create_hash,
     stop,
 )
+from .errors import RemoteError
 from .nosideeffects import nosideeffects as _is_free_of_side_effects
-from .registrations import canonical, release_twin_of, twins_of
+from .registrations import canonical
 
 logger = logging.getLogger(__name__)
 
@@ -33,108 +36,51 @@ VRPC_PROTOCOL_VERSION = 4
 
 _CLIENT_INFO = "__clientInfo__"
 _PROBE = "__probe__"
-_HANDLER = "\u0000vrpc-handler"
 
 # The functions of an event emitter, as pyee names them and as Node.js does
 _ADDERS = ("on", "add_listener", "addListener")
-_REMOVERS = ("off", "remove_listener", "removeListener")
+_EMITTER_REMOVERS = ("off", "remove_listener", "removeListener")
 _REMOVE_ALL = ("remove_all_listeners", "removeAllListeners")
+# The functions that take back what a function among their arguments
+# subscribed
+_REMOVER = re.compile(r"^(off|remove|unmonitor|unsignal)")
+# How a proxy's vrpc_on reaches the wrapping of its arguments
+_VRPC_ON = "vrpc_on"
 
 # What a class info says a function returns that takes handlers (CL-8)
 _DECLARED_REGISTRATION = re.compile(
-    r"^(?:(?:Promise|Awaitable|Coroutine)\s*[<\[].*?)?Registration\s*[>\]]?$"
+    r"^(?:(?:Promise|Awaitable|Coroutine)\.?\s*[<\[].*?)?Registration\s*[>\]]?$"
 )
 
+# What update_credentials leaves as it is
+_KEEP = object()
 
-class _VrpcProxy:
-    """A proxy object that forwards method calls to a remote instance."""
-
-    def __init__(self, client, agent, class_name, instance):
-        self._client = client
-        self._agent = agent
-        self._class_name = class_name
-        self._instance = instance
-        self.vrpc_instance_id = instance
-
-    def __getattr__(self, name):
-        if name.startswith("__") and name.endswith("__"):
-            # what Python itself looks for is not a function of the instance
-            raise AttributeError(name)
-
-        async def remote_method(*args):
-            return await self._client._call(
-                self._agent, self._class_name, self._instance, name, list(args)
-            )
-
-        return remote_method
-
-    async def vrpc_on(self, function_name, *args):
-        """
-        Subscribes to a function that calls its handlers again and again,
-        whatever its name: every function among the arguments is a handler
-        """
-        return await self._client._call(
-            self._agent,
-            self._class_name,
-            self._instance,
-            function_name,
-            list(args),
-            is_event_function=True,
-        )
-
-    def vrpc_off(self, callback):
-        """
-        Withdraws what a function subscribed on this instance. Its events end
-        at once; await what is returned to know that the agent was told.
-        """
-        return asyncio.ensure_future(
-            self._client._unsubscribe_from(callback, self._agent, self._instance)
-        )
+# A call that waits for an answer: its future, the agent that answers, how
+# errors name it, and the arguments it declared subscriptions with
+_Waiting = namedtuple("_Waiting", "future agent call context function args")
 
 
-class _Declaration:
-    """
-    One call of an event function with handlers, as the client wants it kept:
-    it is declared again after a loss. Each handler is one subscription.
-    """
-
-    def __init__(self, key, agent, class_name, instance, function, args):
-        self.key = key
-        self.agent = agent
-        self.class_name = class_name
-        # the instance, None for the class itself
-        self.instance = instance
-        self.function = function
-        self.args = args
-        self.subscriptions = []
-        self.is_call_all = False
-        self.selection = None
-        self.is_confirmed = False
-        # why it is lost, while it is
-        self.lost = None
-        # the instances a subscription of all instances was withdrawn or
-        # ended at
-        self.stopped = set()
-
-    @property
-    def event(self):
-        is_named = self.function in _ADDERS and self.args
-        return self.args[0] if is_named and isinstance(self.args[0], str) else None
-
-    @property
-    def plain_args(self):
-        return [arg for arg in self.args if not callable(arg)]
+def _listed(names, maximum=8):
+    """Names for an error message: the first few, and how many there are"""
+    names = list(names)
+    if not names:
+        return "none"
+    shown = ", ".join(names[:maximum])
+    return f"{shown}, ... ({len(names)})" if len(names) > maximum else shown
 
 
-class _Subscription:
-    def __init__(self, subscription_id, declaration, callback):
-        self.id = subscription_id
-        self.declaration = declaration
-        self.callback = callback
+def _because(reason):
+    # a timeout says how long the client waited; what follows the colon
+    # says for what, as far as the agents' announcements tell
+    return f": {reason}" if reason else ""
 
 
-def _identity(callback):
-    """What tells two functions apart: a bound method is a new object each time it is looked up"""
+def _kind(value):
+    return "nothing" if value is None else type(value).__name__
+
+
+def _ref(callback):
+    """What tells two functions apart, also one that cannot be hashed"""
     try:
         hash(callback)
         return callback
@@ -142,17 +88,144 @@ def _identity(callback):
         return id(callback)
 
 
+def _base36(number):
+    digits = ""
+    while True:
+        number, digit = divmod(number, 36)
+        digits = "0123456789abcdefghijklmnopqrstuvwxyz"[digit] + digits
+        if not number:
+            return digits
+
+
+def _is_event_id(value):
+    return isinstance(value, str) and value.startswith("__e__")
+
+
+class _Proxy:
+    """
+    Stands for an instance elsewhere. It has the member functions its class
+    listed when the proxy was made, each to be awaited, and
+
+      vrpc_client_id: who uses the client the proxy is of
+      vrpc_connection_id: the connection of that client
+      vrpc_instance_id: the name of the instance
+      vrpc_proxy_id: tells this proxy from every other
+    """
+
+    def __init__(self, client, agent, class_name, instance, proxy_id, functions):
+        self.vrpc_client_id = client.get_client_id()
+        self.vrpc_connection_id = client.get_connection_id()
+        self.vrpc_instance_id = instance
+        self.vrpc_proxy_id = proxy_id
+        self._client = client
+        self._agent = agent
+        self._class_name = class_name
+        self._instance = instance
+        self._functions = frozenset(functions)
+        # a class that has functions of these names keeps them
+        for name in ("vrpc_on", "vrpc_off"):
+            if name in self._functions:
+                setattr(self, name, self._function(name))
+
+    def __getattr__(self, name):
+        if name.startswith("_"):
+            # what Python itself looks for is no function of the instance
+            raise AttributeError(name)
+        if name not in self._functions:
+            raise AttributeError(
+                f'Class "{self._class_name}" of agent "{self._agent}" lists no'
+                f' member function "{name}"'
+            )
+        return self._function(name)
+
+    def _function(self, name):
+        client = self._client
+        if name in _REMOVE_ALL:
+
+            async def remove_all(event=None):
+                return await client._remove_all_listeners(self, name, event)
+
+            return remove_all
+
+        async def remote(*args):
+            return await client._call_proxy(self, name, list(args))
+
+        remote.__name__ = name
+        return remote
+
+    async def vrpc_on(self, function_name, *args):
+        """
+        Subscribes to a function that calls its handlers again and again,
+        whatever its name: every function among the arguments is a handler
+        """
+        return await self._client._vrpc_on(self, function_name, list(args))
+
+    async def vrpc_off(self, function_name):
+        """
+        Withdraws what this client subscribed of a function on this
+        instance, and returns whether there was something
+        """
+        return await self._client._vrpc_off(self, function_name)
+
+
+class _Subscription:
+    """
+    What a call of an event function declared with one of its handlers: one
+    per target, function, arguments and handler, named by its id
+    """
+
+    def __init__(
+        self,
+        subscription_id,
+        identity,
+        agent,
+        class_name,
+        instance,
+        event,
+        function_name,
+        is_call_all,
+        selection,
+        callback,
+    ):
+        self.id = subscription_id
+        self.topic = subscription_id[5:]
+        self.identity = identity
+        self.agent = agent
+        self.class_name = class_name
+        # the instance, None for the class itself
+        self.instance = instance
+        self.event = event
+        self.function_name = function_name
+        self.is_call_all = is_call_all
+        # the instances a subscription of all instances selects, None: all
+        self.selection = selection
+        self.callback = callback
+        # the request that declared it: {"topic", "c", "f", "a", "l"}
+        self.declaration = None
+        self.confirmed = False
+        # its agent went offline: declared again once that is back
+        self.lost = False
+        # the instances a subscription of all instances was withdrawn at
+        self.withdrawn = set()
+
+
 class VrpcClient(EventEmitter):
     """
     Client for creating proxies and remotely calling functions.
 
     Events:
-      connect: the client is connected, and the broker took its subscriptions
-      offline: the broker could not be reached, or the connection is lost
+      connect: the broker took the client; its subscriptions follow, and
+        connect() returns once they stand
+      offline: the broker could not be reached, or the connection is lost;
+        once for an outage
+      close: a connection to the broker ended, or could not be made
       reconnect: the client tries its broker again
-      error (exception): the broker refused the client, or subscriptions of it
-      agent (info): an agent announced itself, or went offline
-      class (info): an agent announced what a class offers
+      error (exception): what kept the client from its broker, each time; a
+        SubscribeError for subscriptions the broker refused or reduced
+      agent (info): an agent announced itself, or went offline: {domain,
+        agent, status, hostname, version}
+      class (info): an agent announced what a class offers: {domain, agent,
+        className, instances, memberFunctions, staticFunctions, meta}
       instanceNew (names, where): shared instances that are new
       instanceGone (names, where): shared instances that are gone
       ended (id, reason, by, info): what a subscription listened to ended,
@@ -173,29 +246,59 @@ class VrpcClient(EventEmitter):
         username: str = None,
         password: str = None,
         token: str = None,
-        timeout: int = 12,
+        timeout: float = 12,
         identity: str = None,
         best_effort: bool = True,
         requires_schema: bool = False,
         mqtt_client_id: str = None,
-        nosideeffects: bool = False,
+        observes: bool = False,
+        keepalive: int = KEEPALIVE,
+        verify_broker: bool = False,
+        ca_file: str = None,
     ):
         """
-        :param timeout: how long to wait for an answer, in seconds
+        :param agent: the agent that is meant where none is named
+        :param broker: <scheme>://<host>[:<port>], with mqtt, mqtts, ws or wss
+        :param timeout: how long to wait for a connection and for an answer,
+            in seconds
         :param identity: names who uses the client: all its connections tell
             agents the same client id
+        :param best_effort: sends at QoS 0, else at QoS 1
         :param requires_schema: gets the meta data of classes as well
-        :param nosideeffects: the client only observes: it sends no request
-            for a function the class info does not declare free of side
-            effects. Implies requires_schema.
+        :param observes: the client only observes: it sends no request for a
+            function the class info does not declare free of side effects.
+            Implies requires_schema.
+        :param keepalive: the MQTT keepalive interval, in seconds
+        :param verify_broker: with TLS the connection is encrypted, but only
+            with this the client checks who it talks to: the broker needs a
+            valid certificate for the host name in its URL, from an authority
+            the system trusts
+        :param ca_file: trusts the certificates in this file (PEM) instead.
+            Implies verify_broker.
         """
         super().__init__()
-        if not domain or any(c in domain for c in "+/#*"):
+        if not domain:
+            raise ValueError("The domain must be specified")
+        if any(c in domain for c in "+/#*"):
             raise ValueError(
-                "Domain must be specified and cannot contain +, /, #, or *"
+                'The domain must NOT contain any of those characters: "+", "/", "#", "*"'
             )
         if any(c in agent for c in "+/#"):
-            raise ValueError("Agent cannot contain +, /, or #")
+            raise ValueError(
+                'The agent must NOT contain any of those characters: "+", "/", "#"'
+            )
+        if identity and any(c in identity for c in "+/#$"):
+            raise ValueError(
+                'The identity must NOT contain any of those characters: "+", "/", "#", "$"'
+            )
+        # it becomes the second level of every topic the client receives on
+        if mqtt_client_id is not None:
+            if not isinstance(mqtt_client_id, str) or not mqtt_client_id:
+                raise ValueError("The mqtt_client_id must be a non-empty string")
+            if any(c in mqtt_client_id for c in "+/#"):
+                raise ValueError(
+                    'The mqtt_client_id must NOT contain any of those characters: "+", "/", "#"'
+                )
 
         self.domain = domain
         self.default_agent = agent
@@ -206,53 +309,74 @@ class VrpcClient(EventEmitter):
         self.timeout = timeout
         self.identity = identity
         self.qos = 0 if best_effort else 1
-        self.nosideeffects = nosideeffects
-        self.requires_schema = requires_schema or nosideeffects
-        self._connection = connection_options(broker)
+        self.observes = observes is True
+        # a client that only observes needs the declarations of the meta data
+        self.requires_schema = requires_schema or self.observes
+        self.keepalive = keepalive
+        # what the URL names of a login counts, as for mqtt.js
+        self._connection, self._url_login = connection_options(
+            broker, verify_broker, ca_file
+        )
 
         self._instance = nanoid(size=8)
         self.mqtt_client_id = mqtt_client_id or self._create_mqtt_client_id()
-        if not self.mqtt_client_id or any(c in self.mqtt_client_id for c in "/+#"):
-            raise ValueError("The MQTT client id must be one topic level")
         # Who uses the client, and this one connection of theirs: its own
         # MQTT client id, so that a broker can confine it to its own topics,
         # and a secret, so that nobody can speak for it (CL-1)
         self.vrpc_client_id = f"{domain}/{platform.node()}/{identity or self._instance}"
-        self._connection_id = f"{domain}/{self.mqtt_client_id}/{nanoid(size=21)}"
+        self._connection_id = f"{domain}/{self.mqtt_client_id}/{nanoid(size=16)}"
 
         self._agents = defaultdict(lambda: {"classes": {}})
-        # request id -> (future of the first answer, agent)
+        # request id -> who waits for the first answer
         self._pending_calls = {}
-        # promise id -> (future of the second answer, agent)
+        # promise id -> who waits for the second answer
         self._promises = {}
         # callback id -> (function, what was called)
         self._pending_callbacks = {}
-        # what is subscribed: key -> declaration, subscription id -> subscription
-        self._declarations = {}
+        # topic -> subscription, and what gives each call its topic:
+        # callback -> {identity of the subscription -> topic}
         self._subscriptions = {}
+        self._subscription_topics = {}
         self._subscription_count = 0
+        # emitter -> {event -> the one callback standing for that contract}
+        self._emitter_listeners = weakref.WeakKeyDictionary()
         self._labels = {}
-        # agent -> withdrawals it could not be told yet (CL-11)
-        self._withdrawals = defaultdict(list)
+        # the agents to declare the subscriptions again to (CL-6), and
+        # agent -> the withdrawals it could not be told yet (CL-11)
+        self._redeclare = set()
+        self._withdrawals = {}
+        # <agent>/<class>/<instance> -> the proxies create() was told to keep
         self._proxies = {}
+        # <agent>/<class>/<instance> -> the isolated instances this
+        # connection created: no class info lists them
+        self._own_isolated = {}
         self._invoke_id = 0
+        self._proxy_id = 0
         self._client = None
         # The task that keeps the connection, and those that send something
         self._runner = None
         self._tasks = set()
-        self._connected = None
+        # connected: the broker took the client. The inbox stands once it
+        # took the subscriptions as well: answers can arrive.
         self._is_connected = False
+        self._inbox_ready = False
+        self._inbox_stands = None
+        self._inbox_waiters = set()
         self._is_leaving = False
-        self._keep_trying = False
+        self._is_silent = False
         self._failure = None
         self._probe_timer = None
+        # set to try the broker at once instead of waiting out a back-off
+        self._hurry = None
+        self._backoff = Backoff()
         self._subscribed = Subscriptions(self.qos, self._report)
 
-        self.on("error", lambda err: logger.debug(f"Client error: {err}"))
-
     def _report(self, error):
-        logger.error(str(error))
         self.emit("error", error)
+
+    @staticmethod
+    def _log_error(error):
+        logger.debug(f"Client error: {error}")
 
     # --- Connection ---
 
@@ -275,50 +399,119 @@ class VrpcClient(EventEmitter):
 
     async def connect(self, keep_trying: bool = False):
         """
-        Connects to the broker and returns once requests can be sent. A
+        Connects to the broker and returns once requests can be sent: the
+        broker took the client and its subscriptions. What the broker
+        retains of the agents has arrived by then with a broker that sends
+        it along with the subscription, as Mosquitto does; who needs a
+        particular agent or class waits for its 'agent' or 'class' event. A
         connection that is lost later comes back by itself.
 
-        :param keep_trying: tries a broker that is not there again and again
-            instead of raising what kept the client from connecting
+        A broker that is not there, or refuses the client, is tried again
+        and again; what it says is emitted as 'error'. When no connection
+        stands within [timeout], a TimeoutError is raised, whose cause is
+        what kept the client from connecting last.
+
+        :param keep_trying: the client keeps trying after that, until end(),
+            and emits 'connect' once it is connected; a further
+            connect(keep_trying=True) waits for it. Without, the client gives
+            up at the timeout and must be connected again.
         """
+        if self._inbox_ready:
+            return
+        if self._is_connected:
+            # connected, its subscriptions on their way: waited for, never
+            # ended from here
+            keep_trying = True
         if not self._runner or self._runner.done():
-            self._keep_trying = keep_trying
             self._is_leaving = False
+            self._is_silent = False
             self._failure = None
-            self._connected = asyncio.Event()
+            self._inbox_stands = asyncio.Event()
+            self._hurry = asyncio.Event()
+            self._backoff.restore()
+            if not self.listeners("error"):
+                # an error nobody listens to is no reason to raise
+                self.on("error", self._log_error)
             self._runner = asyncio.ensure_future(self._run())
-        connected = asyncio.ensure_future(self._connected.wait())
+        runner = self._runner
+        standing = asyncio.ensure_future(self._inbox_stands.wait())
         try:
             await asyncio.wait(
-                {connected, self._runner}, return_when=asyncio.FIRST_COMPLETED
+                {standing, runner},
+                timeout=self.timeout,
+                return_when=asyncio.FIRST_COMPLETED,
             )
         finally:
-            connected.cancel()
-        if not self._connected.is_set():
-            raise self._failure or RuntimeError("The client was ended")
+            standing.cancel()
+        if self._inbox_ready:
+            return
+        if runner.done():
+            raise ConnectionError("The client was ended")
+        if not keep_trying:
+            # a client that gave up tries no more
+            await self._stop()
+        raise TimeoutError(
+            f"Connection trial timed out (> {self.timeout} s)"
+        ) from self._failure
 
-    def update_credentials(self, username=None, password=None, token=None):
-        """What the next attempt to connect logs in with, e.g. a renewed token"""
-        self.username = username if username is not None else self.username
-        self.password = password if password is not None else self.password
-        self.token = token if token is not None else self.token
+    def update_credentials(self, username=_KEEP, password=_KEEP, token=_KEEP):
+        """
+        Replaces what the client logs in with, a renewed token, say; only
+        what is given changes, and None takes it away. A connection that
+        stands carries on undisturbed and the next one logs in with it; a
+        client that is being refused right now tries again at once instead
+        of waiting.
+        """
+        if username is not _KEEP:
+            self.username = username
+        if password is not _KEEP:
+            self.password = password
+        if token is not _KEEP:
+            self.token = token
+        self._backoff.restore()
+        if self._hurry:
+            self._hurry.set()
 
-    async def reconnect_with_token(self, token):
-        """Leaves the broker and comes back with another token"""
+    async def reconnect_with_token(self, token, agent: str = None):
+        """
+        Leaves the broker and comes back with another token. The agents do
+        not learn of it: what the connection holds with them stays.
+
+        :param agent: the agent that is meant from now on where none is named
+        """
         self.token = token
-        await self._stop()
+        if agent is not None:
+            self.default_agent = agent
+        await self._stop(is_silent=True)
+        self._lose_answers("this client lost its connection")
         await self.connect()
 
     async def end(self):
-        """Says goodbye to the agents it used and disconnects."""
+        """
+        Says goodbye to the agents it used and disconnects, for good: the
+        client does not log in again by itself. What it subscribed is over,
+        and nobody listens to its events any more.
+        """
+        if not self._runner:
+            return
+        # whoever ends says so, and nothing after it
+        self._lose_answers("the client ended")
         await self._stop()
-        self._fail_pending(RuntimeError("The client was ended"))
+        self._runner = None
+        self._pending_callbacks.clear()
+        # the agents withdraw what this connection held: nothing to declare
+        # again, nothing left to withdraw
+        self._subscriptions = {}
+        self._redeclare.clear()
+        self._withdrawals.clear()
         self.emit("end")
+        self.remove_all_listeners()
 
-    async def _stop(self):
+    async def _stop(self, is_silent=False):
         if self._probe_timer:
             self._probe_timer.cancel()
             self._probe_timer = None
+        self._is_silent = is_silent
         runner = self._runner
         if runner and not runner.done():
             await stop(runner, lambda: self._is_leaving)
@@ -326,19 +519,19 @@ class VrpcClient(EventEmitter):
                 # what ended it is nobody's to raise any more
                 runner.exception()
         self._is_connected = False
+        self._inbox_ready = False
 
     async def _run(self):
         """Keeps a connection to the broker, until cancelled"""
-        delay = RECONNECT_PERIOD
-        is_first = True
+        is_offline = False
         while True:
             try:
                 async with self._connect() as client:
                     self._client = client
                     try:
-                        await self._handle_connect()
-                        is_first = False
-                        delay = RECONNECT_PERIOD
+                        await self._handle_connect(client)
+                        is_offline = False
+                        self._backoff.restore()
                         async for message in client.messages:
                             await self._handle_message(message)
                     except asyncio.CancelledError:
@@ -348,40 +541,70 @@ class VrpcClient(EventEmitter):
                         await self._say_goodbye()
                         raise
             except aiomqtt.MqttError as error:
-                if is_refusal(error):
-                    self.emit("error", error)
-                if is_first and not self._keep_trying:
-                    # for connect() to raise
-                    self._failure = error
-                    return
+                # for connect() to tell what kept the client from connecting
+                self._failure = error
                 logger.warning(f"No connection to {self.broker}: {error}")
-                delay = next_delay(delay, error)
-                # a second answer can no longer arrive on this connection
-                self._fail_pending(RuntimeError("The connection was lost"))
-                self.emit("offline")
-            finally:
-                self._client = None
-                self._is_connected = False
-            await asyncio.sleep(delay)
+                self.emit("error", error)
+                delay = self._backoff.failed(error)
+                self._close()
+                if not is_offline:
+                    # once for an outage, however often the broker is tried
+                    is_offline = True
+                    self._forget_agents()
+                    self.emit("offline")
+                self.emit("close")
+            except asyncio.CancelledError:
+                self._close()
+                self.emit("close")
+                raise
+            # new credentials are tried at once (update_credentials)
+            self._hurry.clear()
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self._hurry.wait(), delay)
             self.emit("reconnect")
 
+    def _close(self):
+        """A connection is no more: the next one subscribes its inbox anew"""
+        self._client = None
+        self._is_connected = False
+        self._inbox_ready = False
+        self._inbox_stands.clear()
+        # an answer can no longer arrive on it
+        self._lose_answers("this client lost its connection")
+
+    def _forget_agents(self):
+        """
+        What the agents announced is as old as the connection it arrived on:
+        the next one brings everything the broker retains anew. The agents
+        delete the isolated instances of a connection whose will is out.
+        """
+        self._agents.clear()
+        self._proxies.clear()
+        self._own_isolated.clear()
+
     def _connect(self):
+        # what the broker sees: a token rides as the password
         username = self.username
         password = self.password
         if self.token:
-            username = username or f"{self.domain}:client@{platform.node()}-py"
+            username = username or (
+                f"{self.domain}:client@{platform.node()}-{sys.platform}-py"
+            )
             password = self.token
+        if self._url_login:
+            username, password = self._url_login
         return aiomqtt.Client(
             **self._connection,
             username=username,
             password=password,
             identifier=self.mqtt_client_id,
-            keepalive=KEEPALIVE,
+            keepalive=self.keepalive,
             # only what agents announce is retained (TR-4)
             will=aiomqtt.Will(
                 topic=f"{self._connection_id}/{_CLIENT_INFO}",
-                payload=self._presence("offline"),
-                qos=self.qos,
+                payload=json.dumps(
+                    {"status": "offline", "clientId": self.vrpc_client_id}
+                ),
                 retain=False,
             ),
         )
@@ -391,7 +614,7 @@ class VrpcClient(EventEmitter):
             {"status": status, "clientId": self.vrpc_client_id, "v": VRPC_PROTOCOL_VERSION}
         )
 
-    async def _handle_connect(self):
+    async def _handle_connect(self, client):
         """
         Subscribes after every connect (TR-2). No request is sent before the
         broker took the subscriptions: its answer would be lost. Answers and
@@ -399,35 +622,60 @@ class VrpcClient(EventEmitter):
         one level below - never more, whoever the client is named after
         (CL-2).
         """
+        self._inbox_ready = False
+        # Everything is declared again as agents of protocol 4 show up: one
+        # that saw this connection go has withdrawn it, one that did not
+        # keeps it, and declaring again changes nothing there (CL-6)
+        for subscription in self._subscriptions.values():
+            self._redeclare.add(subscription.agent)
+        self._is_connected = True
+        logger.info("Client connected successfully.")
+        self.emit("connect")
         agent_filter = self.default_agent if self.default_agent != "*" else "+"
         info_topic = "__classInfo__" if self.requires_schema else "__classInfoConcise__"
-        topics = [
-            f"{self.domain}/{agent_filter}/__agentInfo__",
-            f"{self.domain}/{agent_filter}/+/{info_topic}",
-            self._connection_id,
-            f"{self._connection_id}/+",
-        ]
-        # an agent that saw the connection go has withdrawn what it held:
-        # everything is declared again as agents show up (CL-6)
-        for declaration in self._declarations.values():
-            declaration.is_confirmed = False
         # what the broker refuses is told as an error, and tried again (TR-7)
-        await self._subscribed.subscribe(self._client, topics)
-        logger.info("Client connected successfully.")
-        self._is_connected = True
-        self._connected.set()
-        self.emit("connect")
+        await self._subscribed.subscribe(
+            client, [f"{self.domain}/{agent_filter}/__agentInfo__"]
+        )
+        await self._subscribed.subscribe(
+            client, [f"{self.domain}/{agent_filter}/+/{info_topic}"]
+        )
+        await self._subscribed.subscribe(
+            client, [self._connection_id, f"{self._connection_id}/+"]
+        )
+        # What the broker retains of the agents came along with those
+        # subscriptions: it is taken before anybody is told that requests
+        # can be sent
+        while self._arrived(client):
+            await self._handle_message(await client.messages.__anext__())
+        self._inbox_ready = True
+        self._inbox_stands.set()
+        for waiter in list(self._inbox_waiters):
+            waiter()
+        for agent in list(self._redeclare):
+            self._redeclare_to(agent)
+        for agent in list(self._withdrawals):
+            self._flush_withdrawals(agent)
+
+    @staticmethod
+    def _arrived(client):
+        """How many messages wait to be taken"""
+        try:
+            return len(client.messages)
+        except TypeError:
+            return client._queue.qsize()
 
     async def _say_goodbye(self):
-        with suppress(Exception):
-            await asyncio.wait_for(
-                self._client.publish(
-                    f"{self._connection_id}/{_CLIENT_INFO}",
-                    self._presence("offline"),
-                    qos=self.qos,
-                ),
-                2,
-            )
+        if not self._is_silent:
+            with suppress(Exception):
+                await asyncio.wait_for(
+                    self._client.publish(
+                        f"{self._connection_id}/{_CLIENT_INFO}",
+                        self._presence("offline"),
+                        qos=self.qos,
+                    ),
+                    2,
+                )
         await self._subscribed.release(self._client)
 
     def _spawn(self, coroutine):
@@ -437,15 +685,44 @@ class VrpcClient(EventEmitter):
         task.add_done_callback(self._tasks.discard)
         return task
 
-    def _fail_pending(self, error, agent=None):
-        """Fails the calls that wait for an answer which can no longer arrive"""
-        for pending in (self._pending_calls, self._promises):
-            for key, (future, of) in list(pending.items()):
-                if agent is not None and of != agent:
+    def _lose_answers(self, reason, agent=None, only_second=False):
+        """
+        The answers that can no longer arrive: their calls fail at once, and
+        a late answer finds nobody waiting
+
+        :param agent: only those this agent owes
+        :param only_second: only the results of promises, the second answers
+        """
+        books = (self._promises,) if only_second else (self._pending_calls, self._promises)
+        for book in books:
+            for key, waiting in list(book.items()):
+                if agent is not None and waiting.agent != agent:
                     continue
-                del pending[key]
-                if not future.done():
-                    future.set_exception(error)
+                del book[key]
+                if not waiting.future.done():
+                    waiting.future.set_exception(
+                        ConnectionError(f"{waiting.call} lost its answer: {reason}")
+                    )
+
+    def _check_connected(self):
+        if not self._is_connected:
+            raise ConnectionError("Client is not connected")
+
+    @staticmethod
+    def _expect_args(shape, args):
+        if args is not None and not isinstance(args, (list, tuple)):
+            raise TypeError(
+                f'"args" lists the arguments in a list, {shape}: got {_kind(args)}'
+            )
+        return list(args or [])
+
+    @staticmethod
+    def _expect_name(shape, instance):
+        if not isinstance(instance, str) or not instance:
+            raise TypeError(
+                f"The instance's name comes first and is a string, {shape}:"
+                f" got {_kind(instance)}"
+            )
 
     # --- Instances and calls ---
 
@@ -460,25 +737,47 @@ class VrpcClient(EventEmitter):
     ):
         """
         Creates an instance and returns a proxy to it. One that exists is
-        not created again: the proxy is one to what is there.
+        not created again: the proxy is one to what is there. A class that
+        is not there yet is waited for, as long as [timeout].
 
+        :param instance: its name, one is made up if not given
+        :param args: the arguments of its constructor
         :param is_isolated: the instance is the client's alone, and gone
             when the client is
         :param cache_proxy: get_instance() gives the same proxy again
         """
+        shape = "create(class_name, instance, args, agent, is_isolated, cache_proxy)"
+        args = self._expect_args(shape, args)
+        self._check_connected()
         instance = instance or nanoid(size=8)
         agent = agent or self.default_agent
         if agent == "*":
-            raise ValueError("An explicit agent must be specified for creation.")
-
+            raise ValueError("Agent must be specified")
         function_name = "__createIsolated__" if is_isolated else "__createShared__"
-        self._check_offered(agent, class_name, function_name)
-        await self._call(agent, class_name, None, function_name, [instance, *(args or [])])
-
-        proxy = _VrpcProxy(self, agent, class_name, instance)
+        payload = self._payload(class_name, function_name, [instance, *args])
+        topic = f"{self.domain}/{agent}/{class_name}/__static__/{function_name}"
+        # an agent that is still starting is waited for
+        await self._wait_until_class_is_online(agent, class_name)
+        call = (
+            f'Proxy creation for class "{class_name}" on agent "{agent}"'
+            f' and domain "{self.domain}"'
+        )
+        instance = await self._ask(agent, topic, payload, call)
+        proxy = self._create_proxy(agent, class_name, instance)
+        key = f"{agent}/{class_name}/{instance}"
+        if is_isolated:
+            # no class info lists an isolated instance: its creator
+            # remembers it
+            self._own_isolated[key] = (agent, class_name, instance)
         if cache_proxy:
-            self._proxies[instance] = proxy
+            self._proxies[key] = proxy
         return proxy
+
+    def _create_proxy(self, agent, class_name, instance):
+        functions = self._plain(self._class_info(agent, class_name).get("memberFunctions"))
+        proxy_id = f"{self._instance}-{self._proxy_id}"
+        self._proxy_id += 1
+        return _Proxy(self, agent, class_name, instance, proxy_id, functions)
 
     async def get_instance(
         self,
@@ -488,16 +787,29 @@ class VrpcClient(EventEmitter):
         no_wait: bool = False,
     ):
         """
-        Returns a proxy to a shared instance that exists.
+        Returns a proxy to an instance that exists: a shared one, or an
+        isolated one this client created. Waits for it to be announced, as
+        long as [timeout].
 
         :param no_wait: fails at once when the client has not heard of it
         """
-        if instance in self._proxies:
-            return self._proxies[instance]
-        agent, class_name = await self._find_instance_info(
-            instance, agent, class_name, no_wait
+        self._expect_name(
+            "get_instance(instance, agent, class_name, no_wait)", instance
         )
-        return _VrpcProxy(self, agent, class_name, instance)
+        self._check_connected()
+        # Instance names are unique per agent only: a kept proxy is served
+        # when it is the one match for the given agent and class
+        kept = [
+            proxy
+            for proxy in self._proxies.values()
+            if proxy._instance == instance
+            and (not agent or proxy._agent == agent)
+            and (not class_name or proxy._class_name == class_name)
+        ]
+        if len(kept) == 1:
+            return kept[0]
+        agent, class_name = await self._find_instance(instance, agent, class_name, no_wait)
+        return self._create_proxy(agent, class_name, instance)
 
     async def delete(
         self,
@@ -506,29 +818,63 @@ class VrpcClient(EventEmitter):
         class_name: str = None,
         no_wait: bool = False,
     ):
-        """Deletes an instance, and returns whether there was one."""
-        if agent is None or class_name is None:
-            agent, class_name = await self._find_instance_info(
-                instance, agent, class_name, no_wait
-            )
-        self._check_offered(agent, class_name, "__delete__")
-        self._proxies.pop(instance, None)
-        deleted = await self._call(agent, class_name, None, "__delete__", [instance])
-        if deleted:
-            # what was subscribed there is lost with it (CL-9)
-            self._lose(
-                [d for d in self._declarations.values() if d.agent == agent and d.instance == instance],
-                "instanceGone",
-            )
+        """
+        Deletes an instance the client has heard of, and returns whether
+        there was one for the agent to delete
+        """
+        self._expect_name("delete(instance, agent, class_name, no_wait)", instance)
+        self._check_connected()
+        agent, class_name = await self._find_instance(instance, agent, class_name, no_wait)
+        payload = self._payload(class_name, "__delete__", [instance])
+        topic = f"{self.domain}/{agent}/{class_name}/__static__/__delete__"
+        await self._wait_until_inbox(class_name, "__delete__", agent)
+        key = f"{agent}/{class_name}/{instance}"
+        self._proxies.pop(key, None)
+        deleted = await self._ask(agent, topic, payload)
+        if deleted is True:
+            self._own_isolated.pop(key, None)
+            # The answer and the class info that no longer lists the
+            # instance travel on different topics, and a broker need not
+            # keep their order: what this client deleted is gone for it at
+            # once
+            self._forget_instance(agent, class_name, instance)
         return deleted
+
+    def _forget_instance(self, agent, class_name, instance):
+        info = self._class_info(agent, class_name)
+        instances = info.get("instances")
+        if not isinstance(instances, list) or instance not in instances:
+            return
+        info["instances"] = [name for name in instances if name != instance]
+        where = {"domain": self.domain, "agent": agent, "className": class_name}
+        self.emit("instanceGone", [instance], where)
+        self._clear_subscriptions(
+            lost_instance=instance, agent=agent, class_name=class_name
+        )
 
     async def call_static(
         self, class_name: str, function_name: str, args: list = None, agent: str = None
     ):
+        """
+        Calls a function of a class itself. A function among the arguments
+        is called back once, or again and again where the function is an
+        event function.
+        """
+        args = self._expect_args("call_static(class_name, function_name, args, agent)", args)
+        self._check_connected()
         agent = agent or self.default_agent
-        if agent == "*":
-            raise ValueError("An explicit agent must be specified for static calls.")
-        return await self._call(agent, class_name, None, function_name, args or [])
+        if self.observes:
+            await self._wait_until_class_is_online(agent, class_name)
+            self._assert_observes_call(agent, class_name, function_name)
+        wrapped = await self._wrap_arguments(agent, class_name, None, None, function_name, args)
+        if wrapped is None:
+            # what the call asked for was done here
+            return None
+        payload = self._payload(class_name, function_name, wrapped)
+        topic = f"{self.domain}/{agent}/{class_name}/__static__/{function_name}"
+        self._declare(payload, topic)
+        await self._wait_until_class_is_online(agent, class_name)
+        return await self._ask(agent, topic, payload)
 
     async def call_all(
         self,
@@ -549,106 +895,135 @@ class VrpcClient(EventEmitter):
         :param instances: the instances to call: a name pattern (`line-*`),
             or a list of names and patterns. All if not given.
         """
-        args = args or []
+        shape = "call_all(class_name, function_name, args, agent, instances)"
+        args = self._expect_args(shape, args)
+        self._check_connected()
         agent = agent or self.default_agent
         if instances is not None and not _pattern.is_selection(instances):
             raise ValueError(
-                f"Invalid selection: {instances!r} (a pattern or a list of them)"
+                f"Invalid instances: {_json.quoted(instances)}"
+                " (a name pattern, or a list of names and patterns)"
             )
-        is_several = isinstance(agent, list) or "*" in agent
-        if not is_several:
-            return await self._call_all_of(agent, class_name, function_name, args, instances)
+        # a selection of everything is no selection
+        selection = instances
+        if instances is not None and _pattern.selects_all(instances):
+            selection = None
+        if isinstance(agent, list) or "*" in agent:
+            return await self._call_all_agents(
+                class_name, function_name, args, agent, selection
+            )
+        special = "__callAll__"
+        if selection is not None:
+            await self._wait_until_class_is_online(agent, class_name)
+            statics = self._plain(self._class_info(agent, class_name).get("staticFunctions"))
+            if "__callMatching__" not in statics:
+                return await self._call_selected(
+                    agent, class_name, function_name, args, selection
+                )
+            special = "__callMatching__"
+        topic = f"{self.domain}/{agent}/{class_name}/__static__/{special}"
+        if self.observes:
+            self._assert_observes(agent, class_name, special)
+        wrapped = await self._wrap_arguments(
+            agent,
+            class_name,
+            None,
+            None,
+            function_name,
+            args,
+            is_call_all=True,
+            selection=selection,
+        )
+        if wrapped is None:
+            return None
+        # the instances of the class are called: the function travels with
+        # the arguments (ALL-1, ALL-4)
+        if selection is None:
+            wrapped = [function_name, *wrapped]
+        else:
+            wrapped = [selection, function_name, *wrapped]
+        payload = self._payload(class_name, function_name, wrapped)
+        self._declare(payload, topic)
+        await self._wait_until_class_is_online(agent, class_name)
+        return await self._ask(agent, topic, payload)
 
-        agents = [
-            name
-            for name in self.get_available_agents()
-            if (name in agent if isinstance(agent, list) else _pattern.matches(agent, name))
-            and class_name in self._agents[name]["classes"]
-        ]
+    async def _call_all_agents(self, class_name, function_name, args, agents, selection):
+        """
+        call_all on several agents: those a list names, or every online
+        agent that offers the class and whose name a pattern matches - all
+        at once, every entry naming its agent
+        """
+        if isinstance(agents, list):
+            names = agents
+        else:
+            names = [
+                name
+                for name in self.get_available_agents()
+                if class_name in self._agents[name]["classes"]
+                and _pattern.matches(agents, name)
+            ]
         answers = await asyncio.gather(
             *(
-                self._call_all_of(name, class_name, function_name, args, instances)
-                for name in agents
+                self.call_all(class_name, function_name, args, name, selection)
+                for name in names
             ),
             return_exceptions=True,
         )
         results = []
-        for name, answer in zip(agents, answers):
+        for name, answer in zip(names, answers):
             if isinstance(answer, BaseException):
                 # an agent that fails as a whole fails for each instance the
                 # client knows of it, the answers of the others stand
-                error = {"message": str(answer) or type(answer).__name__}
-                known = self.get_available_instances(class_name, name)
-                if instances is not None:
-                    known = [it for it in known if _pattern.selects(instances, it)]
+                error = {"message": str(answer)}
+                known = [
+                    it
+                    for it in self._instances_of(class_name, name)
+                    if selection is None or _pattern.selects(selection, it)
+                ]
                 answer = [{"id": it, "err": error} for it in known] or [{"err": error}]
-            results.extend({**entry, "agent": name} for entry in answer)
+            results.extend({"agent": name, **entry} for entry in answer or [])
         return results
 
-    async def _call_all_of(self, agent, class_name, function_name, args, instances):
-        """Calls all instances of a class on one agent, or those a selection names"""
-        statics = self._class_info(agent, class_name).get("staticFunctions", [])
-        is_subscription = any(callable(arg) for arg in args) and self._is_event_function(
-            agent, class_name, function_name
-        )
-        if instances is None:
-            wrapper = ["__callAll__"]
-        elif "__callMatching__" in statics:
-            wrapper = ["__callMatching__", instances]
-        elif is_subscription:
-            # as single calls its events would not name their instance (ALL-3)
-            raise ValueError(
-                f"Agent '{agent}' cannot subscribe selected instances at once"
+    async def _call_selected(self, agent, class_name, function_name, args, selection):
+        """
+        A selection towards an agent that does not select instances: one
+        call per selected instance, answered as call_all answers, never all
+        of them (ALL-6). A subscription is refused: its events, one per
+        instance, would not name their instance.
+        """
+        if any(callable(arg) or self._is_emitter(arg) for arg in args):
+            raise RuntimeError(
+                f"Agent {agent} does not select instances for callbacks and events"
+                " (its class info lists no __callMatching__): update it, or call"
+                " without instances"
             )
-        else:
-            # an agent that does not select: each selected instance on its
-            # own, never all of them (ALL-6)
-            names = [
-                name
-                for name in self.get_available_instances(class_name, agent)
-                if _pattern.selects(instances, name)
-            ]
-            answers = await asyncio.gather(
-                *(self._call(agent, class_name, name, function_name, list(args)) for name in names),
-                return_exceptions=True,
-            )
-            return [
-                {"id": name, "err": {"message": str(answer) or type(answer).__name__}}
-                if isinstance(answer, BaseException)
-                else {"id": name, "val": answer}
-                if answer is not None
-                else {"id": name}
-                for name, answer in zip(names, answers)
-            ]
-        entries = await self._call(
-            agent, class_name, None, function_name, list(args), wrapper=wrapper
-        )
-        return [self._entry(entry) for entry in entries or []]
 
-    @staticmethod
-    def _entry(entry):
-        """An entry as protocol 4 has it: the instance with its result, or with its error"""
-        if not isinstance(entry, dict):
-            return entry
-        error = entry.get("err")
-        if error is not None:
-            error = error if isinstance(error, dict) else {"message": str(error)}
-            return {"id": entry.get("id"), "err": error}
-        return {key: value for key, value in entry.items() if key != "err" and value is not None}
+        async def call(name):
+            try:
+                proxy = await self.get_instance(name, agent, class_name)
+                return {"id": name, "val": await getattr(proxy, function_name)(*args)}
+            except Exception as error:
+                return {"id": name, "err": {"message": str(error)}}
 
-    async def get_registrations(self, class_name: str, instance: str = None, agent: str = None):
+        selected = [
+            name
+            for name in self._instances_of(class_name, agent)
+            if _pattern.selects(selection, name)
+        ]
+        return list(await asyncio.gather(*(call(name) for name in selected)))
+
+    async def get_registrations(self, class_name: str = None, instance: str = None, agent: str = None):
         """
         Lists what is registered on an instance, or on a class itself without
         one: function, arguments, who subscribed (their labels), how many
         events. Needs an agent of protocol 4.
         """
-        agent = agent or self.default_agent
-        return await self._call(agent, class_name, instance, "__registrations__", [])
+        return await self._call_protocol(class_name, instance, agent, "__registrations__", [])
 
     async def end_registration(
         self,
-        class_name: str,
-        function_name: str,
+        class_name: str = None,
+        function_name: str = None,
         args: list = None,
         instance: str = None,
         agent: str = None,
@@ -659,21 +1034,44 @@ class VrpcClient(EventEmitter):
         told that it ended and by whom. Returns whether there was such a
         registration. Needs an agent of protocol 4.
         """
-        agent = agent or self.default_agent
-        return await self._call(
-            agent, class_name, instance, "__end__", [function_name, args or [], by]
+        shape = "end_registration(class_name, function_name, args, instance, agent, by)"
+        args = self._expect_args(shape, args)
+        return await self._call_protocol(
+            class_name, instance, agent, "__end__", [function_name, args, by]
         )
+
+    async def _call_protocol(self, class_name, instance, agent, function_name, args):
+        """Calls a function of the protocol that only agents of protocol 4 have"""
+        self._check_connected()
+        agent = agent or self.default_agent
+        if instance and (agent == "*" or not class_name):
+            agent, class_name = await self._find_instance(
+                instance, None if agent == "*" else agent, class_name
+            )
+        if agent == "*":
+            raise ValueError("Agent must be specified")
+        await self._wait_until_class_is_online(agent, class_name)
+        if self._version(agent) < 4:
+            raise RuntimeError(f'Agent "{agent}" does not speak protocol 4')
+        payload = self._payload(instance or class_name, function_name, args)
+        topic = (
+            f"{self.domain}/{agent}/{class_name}/{instance or '__static__'}/{function_name}"
+        )
+        return await self._ask(agent, topic, payload)
 
     async def unregister_agent(self, agent: str):
         """
         Clears what the broker retains of an agent that is offline, and
         returns whether there was something to clear
         """
+        if self.observes:
+            raise PermissionError(
+                f'Unregistering agent "{agent}" removes what the broker retains:'
+                " this client only observes"
+            )
         info = self._agents.get(agent)
         if not info or info.get("status") != "offline":
             return False
-        if self.nosideeffects:
-            raise PermissionError("A client that only observes unregisters no agent")
         topics = [f"{self.domain}/{agent}/__agentInfo__"]
         for class_name in info["classes"]:
             topics.append(f"{self.domain}/{agent}/{class_name}/__classInfo__")
@@ -686,6 +1084,7 @@ class VrpcClient(EventEmitter):
     # --- What agents announce ---
 
     def get_system_information(self) -> dict:
+        """All the client has heard: agent -> {status, hostname, version, v, classes}"""
         return dict(self._agents)
 
     def get_available_agents(self, must_be_online: bool = True) -> list:
@@ -701,37 +1100,44 @@ class VrpcClient(EventEmitter):
     def get_available_instances(
         self, class_name: str, agent: str = None, must_be_online: bool = True
     ) -> list:
-        info = self._classes(agent, must_be_online).get(class_name, {})
-        return list(info.get("instances", []))
+        return self._instances_of(class_name, agent, must_be_online)
 
     def get_available_member_functions(
         self, class_name: str, agent: str = None, must_be_online: bool = True
     ) -> list:
         info = self._classes(agent, must_be_online).get(class_name, {})
-        return self._plain(info.get("memberFunctions", []))
+        return self._plain(info.get("memberFunctions"), is_unique=False)
 
     def get_available_static_functions(
         self, class_name: str, agent: str = None, must_be_online: bool = True
     ) -> list:
         info = self._classes(agent, must_be_online).get(class_name, {})
-        return self._plain(info.get("staticFunctions", []))
+        return self._plain(info.get("staticFunctions"), is_unique=False)
 
     def _classes(self, agent, must_be_online):
         agent = agent or self.default_agent
         if agent == "*":
-            raise ValueError("An explicit agent must be specified.")
+            raise ValueError("Agent must be specified")
         info = self._agents.get(agent)
         if not info or (must_be_online and info.get("status") != "online"):
             return {}
         return info["classes"]
 
+    def _instances_of(self, class_name, agent, must_be_online=True):
+        info = self._classes(agent, must_be_online).get(class_name, {})
+        return list(info.get("instances") or [])
+
     @staticmethod
-    def _plain(functions):
-        """Function names without the signatures an agent may list them with (16.2)"""
+    def _plain(functions, is_unique=True):
+        """
+        Function names without the signatures an agent may list them with
+        (16.2): each once, or once per overload it lists
+        """
         names = []
-        for function in functions:
-            name = function.split("-")[0]
-            if name not in names:
+        for function in functions or []:
+            position = function.find("-")
+            name = function[:position] if position > 0 else function
+            if not is_unique or name not in names:
                 names.append(name)
         return names
 
@@ -740,148 +1146,381 @@ class VrpcClient(EventEmitter):
 
     def _version(self, agent):
         version = self._agents.get(agent, {}).get("v")
-        return version if isinstance(version, (int, float)) else 0
+        is_number = isinstance(version, (int, float)) and not isinstance(version, bool)
+        return version if is_number else 0
 
-    def _check_offered(self, agent, class_name, function_name):
-        """A class offered in part lists what it offers, and nothing else is (16.5)"""
-        info = self._class_info(agent, class_name)
-        if self._version(agent) < 4 or not info:
+    def _has_class_online(self, agent, class_name):
+        info = self._agents.get(agent)
+        return bool(info) and info.get("status") == "online" and class_name in info["classes"]
+
+    async def _wait_until_class_is_online(self, agent, class_name):
+        """
+        The class is online and the inbox of this connection stands: a
+        request sent now can be answered. The agent info and the class info
+        travel on topics of their own and come in either order, the inbox
+        may stand before or after them: each of them can complete the
+        picture.
+        """
+        if self._inbox_ready and self._has_class_online(agent, class_name):
             return
-        if function_name not in info.get("staticFunctions", []):
-            raise ValueError(
-                f"Class '{class_name}' of agent '{agent}' does not offer {function_name}"
-            )
+        arrived = asyncio.Event()
 
-    async def _find_instance_info(self, instance, agent=None, class_name=None, no_wait=False):
-        for _ in range(1 if no_wait else max(1, int(self.timeout * 10))):
-            agents_to_search = [agent] if agent else self.get_available_agents()
-            for agent_name in agents_to_search:
-                classes = self._agents.get(agent_name, {}).get("classes", {})
-                for klass, data in classes.items():
-                    if class_name and klass != class_name:
-                        continue
-                    if instance in data.get("instances", []):
-                        return agent_name, klass
-            if not no_wait:
-                await asyncio.sleep(0.1)
-        raise ValueError(f"Instance '{instance}' could not be found.")
+        def check(*_):
+            if self._inbox_ready and self._has_class_online(agent, class_name):
+                arrived.set()
+
+        self.on("class", check)
+        self.on("agent", check)
+        self._inbox_waiters.add(check)
+        try:
+            await asyncio.wait_for(arrived.wait(), self.timeout)
+        except asyncio.TimeoutError:
+            raise TimeoutError(
+                f'Connection to class "{class_name}" on agent "{agent}" and domain'
+                f' "{self.domain}" timed out (> {self.timeout} s)'
+                + _because(self._why_no_class(agent, class_name))
+            ) from None
+        finally:
+            self.remove_listener("class", check)
+            self.remove_listener("agent", check)
+            self._inbox_waiters.discard(check)
+
+    async def _wait_until_inbox(self, context, function_name, agent):
+        """
+        Waits until the inbox of this connection stands, the topic its
+        answers arrive on: a request published before finds nobody
+        subscribed for its answer. Fails as such a call would, after
+        [timeout], and at once when there is no connection at all.
+        """
+        if not self._runner or self._runner.done():
+            raise ConnectionError("Client is not connected")
+        if self._inbox_ready:
+            return
+        try:
+            await asyncio.wait_for(self._inbox_stands.wait(), self.timeout)
+        except asyncio.TimeoutError:
+            raise TimeoutError(
+                f'Function call "{context}::{function_name}()" on agent "{agent}"'
+                f" timed out (> {self.timeout} s)"
+            ) from None
+
+    def _find_own_isolated(self, instance, agent, class_name):
+        hits = [
+            own
+            for own in self._own_isolated.values()
+            if own[2] == instance
+            and (not agent or agent == "*" or own[0] == agent)
+            and (not class_name or own[1] == class_name)
+        ]
+        return hits[0][:2] if len(hits) == 1 else None
+
+    def _find_announced(self, instance, agent, class_name):
+        """Who lists an instance and is not offline: (agent, class), or None"""
+        names = list(self._agents)
+        if not agent and self.default_agent != "*" and self.default_agent in names:
+            # the instances of the client's own agent are found first
+            names.remove(self.default_agent)
+            names.insert(0, self.default_agent)
+        for name in names:
+            if agent and name != agent:
+                continue
+            info = self._agents[name]
+            if info.get("status") == "offline":
+                continue
+            for klass, data in info["classes"].items():
+                if class_name and klass != class_name:
+                    continue
+                if instance in (data.get("instances") or []):
+                    return name, klass
+        return None
+
+    async def _find_instance(self, instance, agent=None, class_name=None, no_wait=False):
+        found = self._find_own_isolated(instance, agent, class_name) or self._find_announced(
+            instance, agent, class_name
+        )
+        if found:
+            return found
+        if no_wait:
+            raise LookupError(f"Could not find instance: {instance}")
+        # A class info can bring the instance about, and so can an agent
+        # info: an agent that comes back lists what it listed before
+        arrived = asyncio.Event()
+
+        def check(*_):
+            if self._find_announced(instance, agent, class_name):
+                arrived.set()
+
+        self.on("class", check)
+        self.on("agent", check)
+        try:
+            await asyncio.wait_for(arrived.wait(), self.timeout)
+        except asyncio.TimeoutError:
+            raise LookupError(
+                f"Could not find instance: {instance} (> {self.timeout} s)"
+                + _because(self._why_no_instance(instance, agent, class_name))
+            ) from None
+        finally:
+            self.remove_listener("class", check)
+            self.remove_listener("agent", check)
+        found = self._find_announced(instance, agent, class_name)
+        if not found:
+            raise LookupError(f"Could not find instance: {instance}")
+        return found
+
+    # --- Why something did not happen, as far as the agents' announcements tell ---
+
+    def _why_no_agent(self, agent):
+        """Why an agent cannot answer, or nothing"""
+        if agent == "*":
+            return (
+                'no agent was named - pass "agent" with the call, or a default'
+                " agent to the client"
+            )
+        info = self._agents.get(agent)
+        if not info or not info.get("status"):
+            online = [
+                name for name, it in self._agents.items() if it.get("status") == "online"
+            ]
+            return (
+                f'no agent "{agent}" is known in domain "{self.domain}"'
+                f" (online: {_listed(online)})"
+            )
+        return "" if info["status"] == "online" else f'agent "{agent}" is offline'
+
+    def _why_no_class(self, agent, class_name):
+        """Why a class did not come online"""
+        no_agent = self._why_no_agent(agent)
+        if no_agent:
+            return no_agent
+        classes = self._agents[agent]["classes"]
+        if class_name in classes:
+            return ""
+        return (
+            f'agent "{agent}" is online and offers no class "{class_name}"'
+            f" (it offers: {_listed(classes)})"
+        )
+
+    def _why_unanswered(self, agent, context, function):
+        """
+        Why a request got no answer: an agent subscribes the static functions
+        its class info lists and the instances that exist, so a request for
+        anything else reaches nobody
+        """
+        no_agent = self._why_no_agent(agent)
+        if no_agent:
+            return no_agent
+        classes = self._agents[agent]["classes"]
+        info = classes.get(context)
+        if info is not None:
+            statics = self._plain(info.get("staticFunctions"))
+            if function in statics:
+                return ""
+            # The protocol's own functions of a class are served as its
+            # class info lists them: a class offered in part may list none
+            # (16.5). Those of no class are served for every class.
+            if function.startswith("__"):
+                if function not in _CLASS_PROTOCOL:
+                    return ""
+                return (
+                    f'class "{context}" of agent "{agent}" does not offer {function}:'
+                    " its class info does not list it"
+                )
+            if function in self._plain(info.get("memberFunctions")):
+                return (
+                    f'"{function}" is a member function of class "{context}"'
+                    " - call it on an instance"
+                )
+            offered = [name for name in statics if not name.startswith("__")]
+            return (
+                f'class "{context}" of agent "{agent}" lists no static function'
+                f' "{function}" (it lists: {_listed(offered)})'
+            )
+        is_listed = any(
+            context in (it.get("instances") or []) for it in classes.values()
+        )
+        is_own = any(
+            own[0] == agent and own[2] == context for own in self._own_isolated.values()
+        )
+        if is_listed or is_own:
+            return ""
+        return (
+            f'agent "{agent}" lists no instance "{context}" - it was deleted,'
+            " or never existed"
+        )
+
+    def _why_no_instance(self, instance, agent=None, class_name=None):
+        """Why an instance was not found: an agent that lists it and is offline"""
+        for name, info in self._agents.items():
+            if agent and agent != "*" and agent != name:
+                continue
+            if info.get("status") == "online":
+                continue
+            for klass, data in info["classes"].items():
+                if class_name and class_name != klass:
+                    continue
+                if instance in (data.get("instances") or []):
+                    return f'agent "{name}" lists it and is offline'
+        return ""
 
     # --- Requests ---
 
-    async def _call(
-        self,
-        agent,
-        class_name,
-        instance,
-        function_name,
-        args,
-        is_event_function=False,
-        wrapper=None,
-    ):
-        """
-        Calls a function of an instance, or of a class without one. Functions
-        among the arguments are handlers of a subscription where the function
-        is an event function, taken back where it is a remover, and called
-        back once else.
-
-        :param wrapper: ["__callAll__"] or ["__callMatching__", selection]:
-            the function is called on the instances of the class
-        """
-        callbacks = [arg for arg in args if callable(arg)]
-        if callbacks and self._is_remover(function_name):
-            await self._remove(agent, class_name, instance, function_name, args, bool(wrapper))
-            if not wrapper:
-                return True
-            return [
-                {"id": name, "val": True}
-                for name in self.get_available_instances(class_name, agent)
-            ]
-        if function_name in _REMOVE_ALL and not wrapper:
-            self._forget_listeners(agent, instance, args[0] if args else None)
-        if callbacks and (
-            is_event_function or self._is_event_function(agent, class_name, function_name)
-        ):
-            return await self._subscribe(
-                agent, class_name, instance, function_name, args, wrapper
-            )
-        wrapped = []
-        for position, arg in enumerate(args):
-            if callable(arg):
-                # called back once (CALL-5)
-                self._invoke_id += 1
-                callback_id = (
-                    f"__f__{agent}-{class_name}-{function_name}-{position}-{self._invoke_id}"
-                )
-                self._pending_callbacks[callback_id] = (
-                    arg,
-                    {
-                        "agent": agent,
-                        "className": class_name,
-                        "instance": instance,
-                        "functionName": function_name,
-                    },
-                )
-                wrapped.append(callback_id)
-            else:
-                wrapped.append(arg)
-        return await self._request(
-            agent, class_name, instance, function_name, wrapped, wrapper=wrapper
-        )
-
-    async def _request(
-        self, agent, class_name, instance, function_name, args, labels=None, wrapper=None
-    ):
-        """Sends a request and returns its result, or raises its error"""
-        if not self._is_connected:
-            raise RuntimeError("Client is not connected")
-        called = function_name
-        if wrapper:
-            # the instances of the class are called: the function travels
-            # with the arguments (ALL-1, ALL-4)
-            called, args = wrapper[0], [*wrapper[1:], function_name, *args]
-        if self.nosideeffects and not _is_free_of_side_effects(
-            self._class_info(agent, class_name), called
-        ):
-            raise PermissionError(
-                f"A client that only observes does not call {class_name}.{called}:"
-                " it is not declared free of side effects"
-            )
+    def _next_id(self):
+        number = self._invoke_id
         self._invoke_id += 1
-        call_id = f"{self._instance}-{self._invoke_id}"
-        payload = {
-            "c": instance or class_name,
-            "f": called,
+        return number
+
+    def _payload(self, context, function_name, args):
+        """A request as protocol 4 has it (section 6.1)"""
+        return {
+            "c": context,
+            "f": function_name,
             "a": args,
-            "i": call_id,
+            "i": f"{self._instance}-{self._next_id()}",
             "s": self._connection_id,
             "v": VRPC_PROTOCOL_VERSION,
             # the client answers probes (CL-12)
             "p": self.vrpc_client_id,
         }
-        if labels:
-            payload["l"] = labels
-        topic = f"{self.domain}/{agent}/{class_name}/{instance or '__static__'}/{called}"
-        first = asyncio.get_running_loop().create_future()
-        self._pending_calls[call_id] = (first, agent)
-        await self._client.publish(topic, json.dumps(payload), qos=self.qos)
+
+    async def _publish(self, topic, payload):
+        """Sends a request. One that cannot be sent is told, not raised."""
+        if self.observes:
+            self._assert_observes_topic(topic)
         try:
+            await self._client.publish(topic, _json.dumps(payload), qos=self.qos)
+        except (aiomqtt.MqttError, AttributeError) as error:
+            logger.warning(f"Could not publish MQTT message because: {error}")
+
+    async def _ask(self, agent, topic, payload, call=None):
+        """Sends a request and returns its result, or raises what became of it"""
+        context, function_name, call_id = payload["c"], payload["f"], payload["i"]
+        if call is None:
+            call = f'Function call "{context}::{function_name}()" on agent "{agent}"'
+        first = asyncio.get_running_loop().create_future()
+        self._pending_calls[call_id] = _Waiting(
+            first, agent, call, context, function_name, payload["a"]
+        )
+        try:
+            await self._publish(topic, payload)
             answer = await asyncio.wait_for(first, self.timeout)
         except asyncio.TimeoutError:
-            self._pending_calls.pop(call_id, None)
+            # what the request was for is said by its topic
+            asked = topic.rsplit("/", 1)[1]
             raise TimeoutError(
-                f"Call to topic {topic} timed out (> {self.timeout}s)"
+                f"{call} timed out (> {self.timeout} s)"
+                + _because(self._why_unanswered(agent, context, asked))
             ) from None
+        finally:
+            self._pending_calls.pop(call_id, None)
         # A promise has no time limit: it fails when its second answer can
         # no longer arrive (CALL-7)
-        return await answer if asyncio.isfuture(answer) else answer
+        result = await answer if asyncio.isfuture(answer) else answer
+        # an agent of protocol 4 that answers a declaring call without an
+        # error holds every subscription the call carried
+        if self._version(agent) >= 4:
+            self._confirm_subscriptions(payload["a"])
+        return result
+
+    async def _call_proxy(self, proxy, function_name, args):
+        agent, class_name, instance = proxy._agent, proxy._class_name, proxy._instance
+        self._assert_observes_call(agent, class_name, function_name)
+        wrapped = await self._wrap_arguments(
+            agent, class_name, instance, proxy.vrpc_proxy_id, function_name, args
+        )
+        if wrapped is None:
+            # what the call asked for was done here
+            return True
+        await self._wait_until_inbox(instance, function_name, agent)
+        payload = self._payload(instance, function_name, wrapped)
+        topic = f"{self.domain}/{agent}/{class_name}/{instance}/{function_name}"
+        self._declare(payload, topic)
+        return await self._ask(agent, topic, payload)
+
+    async def _vrpc_on(self, proxy, function_name, args):
+        agent, class_name, instance = proxy._agent, proxy._class_name, proxy._instance
+        if function_name not in proxy._functions:
+            raise ValueError("Bad magic")
+        self._assert_observes_call(agent, class_name, function_name)
+        # (the function that is meant comes first)
+        wrapped = await self._wrap_arguments(
+            agent, class_name, instance, proxy.vrpc_proxy_id, _VRPC_ON, [function_name, *args]
+        )
+        if wrapped is None:
+            return None
+        await self._wait_until_inbox(instance, function_name, agent)
+        payload = self._payload(instance, function_name, wrapped[1:])
+        topic = f"{self.domain}/{agent}/{class_name}/{instance}/{function_name}"
+        self._declare(payload, topic)
+        return await self._ask(agent, topic, payload)
+
+    async def _vrpc_off(self, proxy, function_name):
+        ids = [
+            subscription.id
+            for subscription in self._subscriptions.values()
+            if subscription.agent == proxy._agent
+            and subscription.class_name == proxy._class_name
+            and subscription.instance == proxy._instance
+            and subscription.function_name == function_name
+        ]
+        if not ids:
+            return False
+        return await self.unsubscribe(ids)
+
+    async def _remove_all_listeners(self, proxy, function_name, event):
+        agent, class_name, instance = proxy._agent, proxy._class_name, proxy._instance
+        if not event:
+            raise ValueError("VRPC does not support removing all listeners")
+        if self.observes:
+            self._assert_observes(agent, class_name, function_name)
+        # What this client subscribed of that event on this instance ends.
+        # An agent of protocol 4 withdraws exactly that and never touches
+        # the other listeners of the emitter.
+        for subscription in list(self._subscriptions.values()):
+            if (
+                subscription.agent == agent
+                and subscription.class_name == class_name
+                and subscription.instance == instance
+                and subscription.event == event
+            ):
+                self._drop_subscription(subscription)
+        await self._wait_until_inbox(instance, function_name, agent)
+        payload = self._payload(instance, function_name, [event])
+        topic = f"{self.domain}/{agent}/{class_name}/{instance}/{function_name}"
+        return await self._ask(agent, topic, payload)
+
+    # --- A client that only observes ---
+
+    def _assert_observes(self, agent, class_name, function_name):
+        if not _is_free_of_side_effects(self._class_info(agent, class_name), function_name):
+            raise PermissionError(
+                f'{class_name}.{function_name} on agent "{agent}" is not declared'
+                " free of side effects: this client only observes"
+            )
+
+    def _assert_observes_call(self, agent, class_name, function_name):
+        """
+        Judges a call before its arguments make anything here: a
+        subscription, a callback waiting for its answer. A remover may
+        withdraw here alone and is judged when it is sent.
+        """
+        if not self.observes or _REMOVER.match(function_name):
+            return
+        self._assert_observes(agent, class_name, function_name)
+
+    def _assert_observes_topic(self, topic):
+        """Every request a client that only observes sends is judged by its topic"""
+        tokens = topic.split("/")
+        if len(tokens) != 5 or tokens[0] != self.domain:
+            return
+        self._assert_observes(tokens[1], tokens[2], tokens[4])
 
     # --- Subscriptions ---
 
     def _is_event_function(self, agent, class_name, function_name):
         """
         Whether a function takes handlers it calls again and again: one the
-        class declares to return a registration, an event emitter's on, and
-        every on_<name> (CL-8)
+        class declares to return a registration, every on_<name> or
+        on<Name>, and what begins with notify, monitor or signal (CL-8)
         """
         meta = self._class_info(agent, class_name).get("meta") or {}
         entry = meta.get(function_name)
@@ -889,114 +1528,379 @@ class VrpcClient(EventEmitter):
         declared = returned.get("type") if isinstance(returned, dict) else None
         if isinstance(declared, str) and _DECLARED_REGISTRATION.match(declared.strip()):
             return True
-        if function_name in _ADDERS or re.match(r"on(_|[A-Z])", function_name):
+        if re.match(r"on(_|[A-Z])", function_name):
             return True
         return bool(re.match(r"(notify|monitor|signal)", function_name))
 
     @staticmethod
-    def _is_remover(function_name):
-        return function_name in _REMOVERS or bool(re.match(r"off(_|[A-Z])", function_name))
+    def _is_emitter(value):
+        """Whether a value is an {emitter, event} contract: events are emitted there"""
+        return (
+            isinstance(value, dict)
+            and "emitter" in value
+            and "event" in value
+            and callable(getattr(value["emitter"], "emit", None))
+        )
 
-    async def _subscribe(self, agent, class_name, instance, function_name, args, wrapper):
+    def _emitter_callback(self, contract, read_only=False):
+        """The one callback standing for an {emitter, event} contract"""
+        emitter, event = contract["emitter"], contract["event"]
+        events = self._emitter_listeners.get(emitter)
+        if events and event in events:
+            return events[event]
+        if read_only:
+            return None
+
+        def callback(*args):
+            emitter.emit(event, *args)
+
+        self._emitter_listeners.setdefault(emitter, {})[event] = callback
+        return callback
+
+    async def _wrap_arguments(
+        self,
+        agent,
+        class_name,
+        instance,
+        proxy_id,
+        function_name,
+        args,
+        is_call_all=False,
+        selection=None,
+    ):
         """
-        Declares the subscriptions of a call: one per function among its
-        arguments. The same call with the same functions is the same
-        subscriptions, however often it is made (EV-2).
+        Puts an id in place of every function among the arguments of a
+        call: that of a subscription where the function is a handler, that
+        of a callback where it is called once. A remover with a function
+        that subscribed withdraws what it subscribed.
+
+        Returns the arguments as they travel, or None when the call was
+        dealt with here.
         """
-        key = (
+        wrapped = []
+        is_event_function = self._is_event_function(agent, class_name, function_name)
+        is_continuous_remover = bool(_REMOVER.match(function_name))
+        is_named = bool(args) and isinstance(args[0], str)
+        is_emitter_remover = function_name in _EMITTER_REMOVERS and is_named
+        is_vrpc_on = function_name == _VRPC_ON
+        for position, arg in enumerate(args):
+            is_contract = self._is_emitter(arg)
+            if not callable(arg) and not is_contract:
+                wrapped.append(arg)
+                continue
+            removes = not is_event_function and (
+                (is_emitter_remover and position == 1) or is_continuous_remover
+            )
+            callback = arg
+            if is_contract:
+                callback = self._emitter_callback(arg, read_only=removes)
+            is_handler = (
+                is_contract
+                or is_vrpc_on
+                or (function_name in _ADDERS and position == 1 and is_named)
+                or is_event_function
+            )
+            if not removes and is_handler:
+                wrapped.append(
+                    self._on_remote_event(
+                        agent,
+                        class_name,
+                        instance,
+                        event=args[0] if is_named else function_name,
+                        callback=callback,
+                        # vrpc_on names the event function first
+                        function_name=args[0] if is_vrpc_on else function_name,
+                        args=args[1:] if is_vrpc_on else args,
+                        position=position - 1 if is_vrpc_on else position,
+                        is_call_all=is_call_all,
+                        selection=selection,
+                    )
+                )
+                continue
+            if removes:
+                subscriptions = []
+                if callback:
+                    subscriptions = self._off_remote_event(
+                        agent,
+                        class_name,
+                        instance,
+                        is_call_all,
+                        selection,
+                        function_name,
+                        args,
+                        position,
+                        callback,
+                    )
+                if subscriptions:
+                    if self._version(agent) >= 4:
+                        # protocol 4 withdraws by id and never calls the
+                        # remover of the class: dealt with here
+                        await self._withdraw_at(
+                            agent, [(subscription, None) for subscription in subscriptions]
+                        )
+                        return None
+                    # an agent before protocol 4 knows only the call of the
+                    # remover, which carries the id
+                    wrapped.append(subscriptions[0].id)
+                    continue
+                if function_name in _EMITTER_REMOVERS:
+                    # Nothing of ours to remove: the subscription is gone
+                    # already, or there never was one. An agent's emitter
+                    # would fail on a listener that is none.
+                    return None
+                # no subscription of this callback: a contract stays empty,
+                # a function is a plain callback after all (remove_item(id,
+                # done))
+                if is_contract:
+                    wrapped.append(None)
+                    continue
+            # a callback that is called once (CALL-5)
+            remote_id = proxy_id or f"{agent}-{class_name}"
+            name = "vrpcOn" if is_vrpc_on else function_name
+            callback_id = f"__f__{remote_id}-{name}-{position}-{self._next_id()}"
+            self._pending_callbacks[callback_id] = (
+                callback,
+                {
+                    "agent": agent,
+                    "className": class_name,
+                    "instance": instance,
+                    "functionName": function_name,
+                },
+            )
+            wrapped.append(callback_id)
+        return wrapped
+
+    @staticmethod
+    def _subscription_key(function_name, args, position):
+        """A call of an event function, but the handler it is about"""
+        function = "on" if function_name in ("addListener", "add_listener") else function_name
+        marked = []
+        for at, arg in enumerate(args):
+            if at == position:
+                marked.append("\u0000vrpc-self")
+            elif callable(arg) or VrpcClient._is_emitter(arg):
+                marked.append("\u0000vrpc-callback")
+            else:
+                marked.append(arg)
+        return f"{function}\u0000{canonical(marked)}"
+
+    @staticmethod
+    def _twin_of(function_name):
+        """
+        The event function a remover undoes: off and remove_listener -> on,
+        off_value -> on_value, unmonitor_x -> monitor_x
+        """
+        if function_name in _EMITTER_REMOVERS:
+            return "on"
+        return re.sub(
+            r"^(off|un)(?=[A-Za-z_])",
+            lambda found: "on" if found.group(1) == "off" else "",
+            function_name,
+        )
+
+    @staticmethod
+    def _identity(agent, class_name, instance, is_call_all, selection, key):
+        """What a subscription is, but its callback"""
+        target = [agent, class_name, instance or None, bool(is_call_all), key]
+        return json.dumps(target if selection is None else [*target, selection])
+
+    def _subscription_topic(self, callback, identity, read_only=False):
+        """The topic of what a callback subscribed, the same for the same call"""
+        topics = self._subscription_topics.get(_ref(callback))
+        if topics is None:
+            if read_only:
+                return None
+            topics = self._subscription_topics.setdefault(_ref(callback), {})
+        topic = topics.get(identity)
+        if not topic and not read_only:
+            # one level below the connection id, where the client listens
+            topic = f"{self._connection_id}/s{_base36(self._subscription_count)}"
+            self._subscription_count += 1
+            topics[identity] = topic
+        return topic
+
+    def _on_remote_event(
+        self,
+        agent,
+        class_name,
+        instance,
+        event,
+        callback,
+        function_name,
+        args,
+        position,
+        is_call_all=False,
+        selection=None,
+    ):
+        """Takes note of a subscription and returns its id (EV-2)"""
+        identity = self._identity(
             agent,
             class_name,
             instance,
-            function_name,
-            canonical([_HANDLER if callable(arg) else arg for arg in args]),
-            tuple(_identity(arg) for arg in args if callable(arg)),
-            canonical(wrapper),
+            is_call_all,
+            selection,
+            self._subscription_key(function_name, args, position),
         )
-        declaration = self._declarations.get(key)
-        is_new = declaration is None
-        if is_new:
-            declaration = _Declaration(key, agent, class_name, instance, function_name, args)
-            declaration.is_call_all = bool(wrapper)
-            declaration.selection = wrapper[1] if wrapper and len(wrapper) > 1 else None
-            for arg in args:
-                if callable(arg):
-                    self._subscription_count += 1
-                    subscription_id = f"__e__{self._connection_id}/s{self._subscription_count}"
-                    subscription = _Subscription(subscription_id, declaration, arg)
-                    declaration.subscriptions.append(subscription)
-                    self._subscriptions[subscription_id] = subscription
-            self._declarations[key] = declaration
-        try:
-            result = await self._declare(declaration)
-        except BaseException:
-            if is_new:
-                self._drop(declaration)
-            raise
-        declaration.stopped.clear()
-        return result
+        topic = self._subscription_topic(callback, identity)
+        subscription_id = f"__e__{topic}"
+        if topic not in self._subscriptions:
+            self._subscriptions[topic] = _Subscription(
+                subscription_id,
+                identity,
+                agent,
+                class_name,
+                instance,
+                event,
+                function_name,
+                is_call_all,
+                selection,
+                callback,
+            )
+        return subscription_id
 
-    async def _declare(self, declaration):
-        ids = iter(subscription.id for subscription in declaration.subscriptions)
-        wire = [next(ids) if callable(arg) else arg for arg in declaration.args]
-        labels = {
-            subscription.id: self._labels[_identity(subscription.callback)]
-            for subscription in declaration.subscriptions
-            if _identity(subscription.callback) in self._labels
-        }
-        wrapper = None
-        if declaration.is_call_all:
-            wrapper = ["__callAll__"]
-            if declaration.selection is not None:
-                wrapper = ["__callMatching__", declaration.selection]
-        result = await self._request(
-            declaration.agent,
-            declaration.class_name,
-            declaration.instance,
-            declaration.function,
-            wire,
-            labels,
-            wrapper,
+    def _off_remote_event(
+        self,
+        agent,
+        class_name,
+        instance,
+        is_call_all,
+        selection,
+        function_name,
+        args,
+        position,
+        callback,
+    ):
+        """
+        Ends here what a callback subscribed on the event function a
+        remover undoes: with the remover's own arguments, else all of it on
+        that function, else all of it on the target. Returns what ended.
+        """
+        twin = self._twin_of(function_name)
+        exact = self._subscription_topic(
+            callback,
+            self._identity(
+                agent,
+                class_name,
+                instance,
+                is_call_all,
+                selection,
+                self._subscription_key(twin, args, position),
+            ),
+            read_only=True,
         )
-        # an agent of protocol 4 that answers holds every subscription
-        declaration.is_confirmed = self._version(declaration.agent) >= 4
-        declaration.lost = None
-        return result
+        found = [self._subscriptions[exact]] if exact in self._subscriptions else []
+        if not found:
+            of_callback = [
+                subscription
+                for subscription in self._subscriptions.values()
+                if _ref(subscription.callback) == _ref(callback)
+                and subscription.agent == agent
+                and subscription.class_name == class_name
+                and subscription.instance == instance
+                and subscription.is_call_all == bool(is_call_all)
+                and subscription.selection == selection
+            ]
+            of_twin = [
+                subscription
+                for subscription in of_callback
+                if self._subscription_key(subscription.function_name, [], -1).split("\u0000")[0]
+                == twin
+            ]
+            found = of_twin or of_callback
+        for subscription in found:
+            self._drop_subscription(subscription)
+        return found
 
-    def _drop(self, declaration):
-        """Forgets a declaration and its subscriptions: their events end at once"""
-        self._declarations.pop(declaration.key, None)
-        for subscription in declaration.subscriptions:
-            self._subscriptions.pop(subscription.id, None)
+    def _drop_subscription(self, subscription, forget=True):
+        """
+        Ends a subscription here: no event reaches its callback any more
 
-    def _info(self, declaration):
+        :param forget: the same call gets another id from now on
+        """
+        if self._subscriptions.get(subscription.topic) is subscription:
+            del self._subscriptions[subscription.topic]
+        if forget:
+            topics = self._subscription_topics.get(_ref(subscription.callback))
+            if topics and topics.get(subscription.identity) == subscription.topic:
+                del topics[subscription.identity]
+                if not topics:
+                    del self._subscription_topics[_ref(subscription.callback)]
+
+    def _declare(self, payload, topic):
+        """
+        Takes note of the request that declares subscriptions, to send it
+        again when they have to be declared again, and adds their labels
+        """
+        labels = {}
+        declared = []
+        for arg in payload["a"]:
+            if not _is_event_id(arg):
+                continue
+            subscription = self._subscriptions.get(arg[5:])
+            if not subscription:
+                continue
+            subscription.declaration = {
+                "topic": topic,
+                "c": payload["c"],
+                "f": payload["f"],
+                "a": payload["a"],
+            }
+            declared.append(subscription)
+            # a declaration names what is wanted now: earlier withdrawals at
+            # single instances are over
+            subscription.withdrawn.clear()
+            if _ref(subscription.callback) in self._labels:
+                labels[arg] = self._labels[_ref(subscription.callback)]
+        if labels:
+            payload["l"] = labels
+            for subscription in declared:
+                subscription.declaration["l"] = labels
+
+    def _confirm_subscriptions(self, args):
+        """Marks the subscriptions among the arguments of a declaring call as held"""
+        for arg in args if isinstance(args, list) else []:
+            subscription = self._subscriptions.get(arg[5:]) if _is_event_id(arg) else None
+            if subscription:
+                subscription.confirmed = True
+
+    def _subscription_info(self, subscription):
         """What a subscription is, for who listens to what happens to it"""
-        return {
-            "agent": declaration.agent,
-            "className": declaration.class_name,
-            "instance": declaration.instance,
-            "functionName": declaration.function,
-            "event": declaration.event,
-            "callAll": declaration.is_call_all,
+        info = {
+            "agent": subscription.agent,
+            "className": subscription.class_name,
+            "instance": subscription.instance,
+            "functionName": subscription.function_name,
+            "event": subscription.event,
+            "callAll": subscription.is_call_all,
         }
+        if subscription.selection is not None:
+            info["instances"] = subscription.selection
+        return info
 
     def get_subscriptions(self, callback=None) -> list:
         """
         Lists what the client subscribed: {id, agent, className, instance,
-        functionName, event, callAll, confirmed, lost} per subscription.
+        functionName, event, callAll, confirmed, lost} per subscription, and
+        `instances` where a subscription of all instances selects some.
         confirmed once an agent of protocol 4 answered that it holds it, lost
-        while its agent is offline or its instance gone.
+        while its agent is offline: it is declared again once that is back.
 
-        :param callback: only what this function subscribed
+        :param callback: only what this function subscribed, or this
+            {"emitter", "event"} contract
         """
+        if callback is not None and self._is_emitter(callback):
+            callback = self._emitter_callback(callback, read_only=True)
+            if callback is None:
+                return []
         return [
             {
                 "id": subscription.id,
-                **self._info(subscription.declaration),
-                "confirmed": subscription.declaration.is_confirmed,
-                "lost": subscription.declaration.lost is not None,
+                **self._subscription_info(subscription),
+                "confirmed": subscription.confirmed,
+                "lost": subscription.lost,
             }
             for subscription in self._subscriptions.values()
-            if callback is None or _identity(subscription.callback) == _identity(callback)
+            if callback is None or _ref(subscription.callback) == _ref(callback)
         ]
 
     def set_subscriber_label(self, callback, label):
@@ -1004,211 +1908,251 @@ class VrpcClient(EventEmitter):
         Gives what a function subscribes a label, which agents list with
         their registrations: who listens, say. It is sent with every
         declaration (CL-7).
+
+        :param callback: a function, or an {"emitter", "event"} contract
         """
-        self._labels[_identity(callback)] = label
+        if self._is_emitter(callback):
+            callback = self._emitter_callback(callback)
+        self._labels[_ref(callback)] = label
 
     async def unsubscribe(self, target, instance: str = None):
         """
         Withdraws subscriptions: their events end at once, and every agent
-        that holds them is told. Returns whether there was anything to
-        withdraw.
+        that holds them is told by id, however they were declared. Returns
+        whether there was anything to withdraw.
 
-        :param target: a subscription id, a list of them, or a function: all
-            it subscribed
-        :param instance: withdraws at this instance only. A subscription of
-            all instances of a class goes on at the others.
+        :param target: a subscription id (with or without its `__e__`), a
+            list of them, a function (all it subscribed), or an {"emitter",
+            "event"} contract (all of it)
+        :param instance: withdraws what is held on this instance only: a
+            subscription declared there ends, one of all instances of a
+            class stops there alone and goes on at the others
         """
-        if callable(target):
-            return await self._unsubscribe_from(target, None, instance)
-        ids = target if isinstance(target, list) else [target]
-        subscriptions = [self._subscriptions[i] for i in ids if i in self._subscriptions]
-        return await self._withdraw(subscriptions, instance)
-
-    async def _unsubscribe_from(self, callback, agent=None, instance=None):
-        subscriptions = [
-            subscription
-            for subscription in self._subscriptions.values()
-            if _identity(subscription.callback) == _identity(callback)
-            and (agent is None or subscription.declaration.agent == agent)
-            and (
-                instance is None
-                or subscription.declaration.is_call_all
-                or subscription.declaration.instance == instance
+        held = list(self._subscriptions.values())
+        if isinstance(target, (str, list)):
+            ids = target if isinstance(target, list) else [target]
+            found = [
+                self._subscriptions.get(i[5:] if _is_event_id(i) else i)
+                for i in ids
+                if isinstance(i, str)
+            ]
+            subscriptions = [subscription for subscription in found if subscription]
+        elif callable(target):
+            subscriptions = [s for s in held if _ref(s.callback) == _ref(target)]
+        elif self._is_emitter(target):
+            callback = self._emitter_callback(target, read_only=True)
+            subscriptions = [s for s in held if callback and s.callback is callback]
+        else:
+            raise TypeError(
+                "unsubscribe expects a subscription id, a callback or an"
+                " {emitter, event} contract"
             )
-        ]
-        return await self._withdraw(subscriptions, instance)
-
-    async def _remove(self, agent, class_name, instance, function_name, args, is_call_all=False):
-        """
-        A remover with functions among its arguments withdraws what they
-        subscribed on the event function it undoes: with the remover's own
-        arguments, else all of it (EV-16)
-        """
-        twins = twins_of(function_name) or []
-        wanted = canonical([_HANDLER if callable(arg) else arg for arg in args])
-        found = []
-        for callback in (arg for arg in args if callable(arg)):
-            held = [
-                subscription
-                for subscription in self._subscriptions.values()
-                if _identity(subscription.callback) == _identity(callback)
-                and subscription.declaration.agent == agent
-                and subscription.declaration.class_name == class_name
-                and subscription.declaration.instance == instance
-                and subscription.declaration.is_call_all == is_call_all
-                and subscription.declaration.function in twins
+        # At one instance: a subscription of all instances stops there, one
+        # declared on that instance ends, any other is not held there
+        at_instance = []
+        if instance is not None:
+            at_instance = [s for s in subscriptions if s.is_call_all]
+            subscriptions = [
+                s for s in subscriptions if not s.is_call_all and s.instance == instance
             ]
-            exact = [
-                subscription
-                for subscription in held
-                if canonical(
-                    [_HANDLER if callable(arg) else arg for arg in subscription.declaration.args]
-                )
-                == wanted
-            ]
-            found.extend(exact or held)
-        await self._withdraw(found)
+        if not subscriptions and not at_instance:
+            return False
+        # no event reaches the consumer from here on
+        by_agent = defaultdict(list)
+        for subscription in subscriptions:
+            self._drop_subscription(subscription)
+            by_agent[subscription.agent].append((subscription, None))
+        for subscription in at_instance:
+            subscription.withdrawn.add(instance)
+            by_agent[subscription.agent].append((subscription, instance))
+        await asyncio.gather(
+            *(self._withdraw_at(agent, entries) for agent, entries in by_agent.items()),
+            return_exceptions=True,
+        )
         return True
 
-    def _forget_listeners(self, agent, instance, event):
-        """remove_all_listeners(event) ends what the client subscribed of it on an instance"""
-        for declaration in list(self._declarations.values()):
-            if declaration.agent != agent or declaration.instance != instance:
-                continue
-            if declaration.function not in _ADDERS:
-                continue
-            if event is None or declaration.event == event:
-                self._drop(declaration)
-
-    async def _withdraw(self, subscriptions, instance=None):
-        """Ends subscriptions here at once, and tells their agents (EV-14)"""
-        told = defaultdict(list)
-        for subscription in subscriptions:
-            declaration = subscription.declaration
-            if instance is not None and declaration.is_call_all:
-                # a subscription of all instances stops at this one alone
-                declaration.stopped.add(instance)
-                entry = {"id": subscription.id, "context": instance}
-            else:
-                self._subscriptions.pop(subscription.id, None)
-                declaration.subscriptions.remove(subscription)
-                if not declaration.subscriptions:
-                    self._declarations.pop(declaration.key, None)
-                entry = subscription.id
-            told[declaration.agent].append((declaration, subscription, entry))
-        for agent, entries in told.items():
-            self._withdrawals[agent].extend(entries)
-            await self._tell_withdrawals(agent)
-        return bool(subscriptions)
-
-    async def _tell_withdrawals(self, agent):
+    async def _withdraw_at(self, agent, entries):
         """
-        Tells an agent what was withdrawn. What it cannot be told now, while
-        it or the client is offline, it is told once both are back (CL-11).
+        Tells an agent what was withdrawn: (subscription, instance) each.
+        What it cannot be told now, while it or the client is offline, it
+        is told once both are back (CL-11).
         """
-        entries = self._withdrawals.get(agent)
-        if not entries or not self._is_connected:
+        info = self._agents.get(agent)
+        if not self._is_connected or not info or info.get("status") != "online":
+            self._withdrawals.setdefault(agent, []).extend(entries)
             return
-        if self._agents.get(agent, {}).get("status") != "online":
+        if self._version(agent) >= 4:
+            await self._send_unsubscribe(agent, entries)
             return
-        del self._withdrawals[agent]
+        # an agent before protocol 4 cannot withdraw at one instance: that
+        # stays here (VER-2)
+        await asyncio.gather(
+            *(
+                self._send_legacy_removal(subscription)
+                for subscription, context in entries
+                if context is None
+            ),
+            return_exceptions=True,
+        )
+
+    def _flush_withdrawals(self, agent):
+        """Sends the withdrawals an agent missed, once it and this client are online"""
+        info = self._agents.get(agent)
+        if agent not in self._withdrawals or not self._is_connected:
+            return
+        if not info or info.get("status") != "online":
+            return
+        self._spawn(self._withdraw_at(agent, self._withdrawals.pop(agent)))
+
+    async def _send_unsubscribe(self, agent, entries):
+        """Withdraws by id at an agent of protocol 4, wherever it holds them (EV-14)"""
+        class_name = entries[0][0].class_name
+        ids = [
+            subscription.id
+            if context is None
+            else {"id": subscription.id, "context": context}
+            for subscription, context in entries
+        ]
+        payload = self._payload(class_name, "__unsubscribe__", ids)
+        topic = f"{self.domain}/{agent}/{class_name}/__static__/__unsubscribe__"
         try:
-            if self._version(agent) >= 4:
-                by_class = defaultdict(list)
-                for declaration, _, entry in entries:
-                    by_class[declaration.class_name].append(entry)
-                for class_name, ids in by_class.items():
-                    await self._request(agent, class_name, None, "__unsubscribe__", ids)
+            await self._ask(agent, topic, payload)
+        except Exception as error:
+            logger.debug(f"Withdrawing subscriptions failed: {error}")
+
+    async def _send_legacy_removal(self, subscription):
+        """An agent before protocol 4: removeListener, or the off twin of the class"""
+        if subscription.is_call_all or not subscription.instance:
+            return
+        if subscription.function_name in _ADDERS:
+            function_name = "removeListener"
+            args = [subscription.event, subscription.id]
+        else:
+            function_name = re.sub(r"^on(?=[A-Z_])", "off", subscription.function_name)
+            listed = self._plain(
+                self._class_info(subscription.agent, subscription.class_name).get(
+                    "memberFunctions"
+                )
+            )
+            if function_name == subscription.function_name or function_name not in listed:
                 return
-            # An agent before protocol 4 knows no ids to withdraw by: a
-            # remover undoes what it can (VER-2)
-            for declaration, subscription, entry in entries:
-                if isinstance(entry, dict):
-                    continue
-                twin = release_twin_of(declaration.function)
-                listed = self._class_info(agent, declaration.class_name).get(
-                    "memberFunctions" if declaration.instance else "staticFunctions", []
-                )
-                listed = self._plain(listed)
-                if declaration.function in _ADDERS:
-                    # removeListener(<event>, <id>), which every such agent
-                    # takes for a remover, unless the class names another
-                    if twin not in listed or "removeListener" in listed:
-                        twin = "removeListener"
-                elif twin not in listed:
-                    continue
-                wire = [
-                    subscription.id if arg is subscription.callback else arg
-                    for arg in declaration.args
-                    if not callable(arg) or arg is subscription.callback
-                ]
-                await self._request(
-                    agent, declaration.class_name, declaration.instance, twin, wire
-                )
-        except Exception as e:
-            logger.warning(f"Could not withdraw subscriptions at agent {agent}: {e}")
+            if not subscription.declaration:
+                return
+            args = subscription.declaration["a"]
+        payload = self._payload(subscription.instance, function_name, args)
+        topic = (
+            f"{self.domain}/{subscription.agent}/{subscription.class_name}"
+            f"/{subscription.instance}/{function_name}"
+        )
+        try:
+            await self._ask(subscription.agent, topic, payload)
+        except Exception as error:
+            logger.debug(f"Removing a subscription failed: {error}")
 
-    def _lose(self, declarations, reason):
-        """Subscriptions are lost: nobody decided that, and it may heal (CL-9)"""
-        for declaration in declarations:
-            if declaration.lost:
+    def _redeclare_to(self, agent):
+        """
+        Declares every subscription held towards an agent of protocol 4
+        again: one that still holds them changes nothing (CL-6, CL-10)
+        """
+        if not self._inbox_ready or agent not in self._redeclare:
+            return
+        info = self._agents.get(agent)
+        if not info or info.get("status") != "online":
+            return
+        self._redeclare.discard(agent)
+        if self._version(agent) < 4:
+            # an older agent would register every handler a second time
+            return
+        declarations = {}
+        for subscription in self._subscriptions.values():
+            if subscription.agent != agent or not subscription.declaration:
                 continue
-            declaration.lost = reason
-            declaration.is_confirmed = False
-            keeps = reason == "agentOffline" and self._version(declaration.agent) >= 4
-            if not keeps and reason == "agentOffline":
-                # an agent before protocol 4 would register a handler twice
-                # that is declared again (CL-10)
-                self._drop(declaration)
-            for subscription in declaration.subscriptions:
-                self.emit("lost", subscription.id, reason, self._info(declaration))
+            declaration = subscription.declaration
+            key = f"{declaration['topic']}\u0000{canonical(declaration['a'])}"
+            declarations.setdefault(key, (declaration, []))[1].append(subscription)
+        # all at once: one that never settles holds up no other
+        for declaration, subscriptions in declarations.values():
+            self._spawn(self._declare_again(agent, declaration, subscriptions))
 
-    async def _heal(self, agent):
-        """
-        Declares again what an agent of protocol 4 may no longer hold: one
-        that still holds it changes nothing (CL-6, CL-10)
-        """
-        for declaration in list(self._declarations.values()):
-            if declaration.agent != agent or declaration.is_confirmed:
+    async def _declare_again(self, agent, declaration, subscriptions):
+        payload = self._payload(declaration["c"], declaration["f"], declaration["a"])
+        if declaration.get("l"):
+            payload["l"] = declaration["l"]
+        try:
+            await self._ask(agent, declaration["topic"], payload)
+        except Exception as error:
+            for subscription in subscriptions:
+                if self._subscriptions.get(subscription.topic) is not subscription:
+                    continue
+                self._drop_subscription(subscription, forget=False)
+                info = self._subscription_info(subscription)
+                self.emit("lost", subscription.id, str(error), info)
+            return
+        entries = []
+        for subscription in subscriptions:
+            if self._subscriptions.get(subscription.topic) is not subscription:
                 continue
-            # an agent before protocol 4 would register a handler a second
-            # time, and an instance has to exist again first (CL-10)
-            if self._version(agent) < 4 or declaration.lost == "instanceGone":
+            if subscription.lost:
+                # a lost subscription is back
+                subscription.lost = False
+                self.emit("healed", subscription.id, self._subscription_info(subscription))
+            # what was withdrawn at single instances stays withdrawn there
+            entries.extend((subscription, context) for context in subscription.withdrawn)
+        if entries:
+            await self._send_unsubscribe(agent, entries)
+
+    def _lose_agent(self, agent, version):
+        """An agent went offline: what it held is lost, and may heal (CL-9)"""
+        is_number = isinstance(version, (int, float)) and not isinstance(version, bool)
+        if not is_number or version < 4:
+            # an agent before protocol 4 would register a handler twice
+            # that is declared again (CL-10)
+            self._redeclare.discard(agent)
+            self._clear_subscriptions(lost_agent=agent)
+            return
+        self._redeclare.add(agent)
+        for subscription in list(self._subscriptions.values()):
+            if subscription.agent != agent or subscription.lost:
                 continue
-            was_lost = declaration.lost is not None
-            try:
-                await self._declare(declaration)
-            except Exception as e:
-                self._drop(declaration)
-                for subscription in declaration.subscriptions:
-                    self.emit("lost", subscription.id, str(e), self._info(declaration))
-                continue
-            # what was withdrawn at single instances meanwhile stays so
-            for instance in declaration.stopped:
-                for subscription in declaration.subscriptions:
-                    self._withdrawals[agent].append(
-                        (declaration, subscription, {"id": subscription.id, "context": instance})
-                    )
-            if was_lost:
-                for subscription in declaration.subscriptions:
-                    self.emit("healed", subscription.id, self._info(declaration))
-        await self._tell_withdrawals(agent)
+            subscription.lost = True
+            subscription.confirmed = False
+            info = self._subscription_info(subscription)
+            self.emit("lost", subscription.id, "agentOffline", info)
+
+    def _clear_subscriptions(
+        self, lost_agent=None, lost_instance=None, agent=None, class_name=None
+    ):
+        """Ends the subscriptions of what is gone for good, and tells so"""
+        reason = "agentOffline" if lost_agent is not None else "instanceGone"
+        for subscription in list(self._subscriptions.values()):
+            if lost_agent is not None:
+                is_obsolete = subscription.agent == lost_agent
+            else:
+                # Instance names are unique per agent only: one of the same
+                # name on another agent keeps its subscriptions
+                is_obsolete = (
+                    subscription.instance == lost_instance
+                    and subscription.agent == agent
+                    and subscription.class_name == class_name
+                )
+            if is_obsolete:
+                self._drop_subscription(subscription, forget=False)
+                info = self._subscription_info(subscription)
+                self.emit("lost", subscription.id, reason, info)
 
     # --- Messages ---
 
     async def _handle_message(self, message: aiomqtt.Message):
-        """Handles and routes all incoming MQTT messages."""
+        """Routes an incoming message to the appropriate handler."""
         topic = message.topic.value
-        logger.debug(f"Client received message on topic: {topic}")
         try:
             if not message.payload:
-                # an agent cleared what the broker retained of it (AG-5)
-                self._handle_cleared(topic)
+                # what an agent cleared of what the broker retained (AG-5)
                 return
             try:
                 payload = json.loads(message.payload)
-            except ValueError:
-                logger.warning(f"Could not decode message on topic: {topic}")
+            except (ValueError, TypeError):
+                logger.error(f'Could not parse MQTT message on topic "{topic}"')
                 return
             # a payload that is no JSON object is nobody's message (TR-5)
             if isinstance(payload, dict):
@@ -1226,7 +2170,7 @@ class VrpcClient(EventEmitter):
             if level == _PROBE:
                 self._handle_probe(payload)
             elif level != _CLIENT_INFO:
-                self._handle_event(f"__e__{topic}", payload)
+                self._handle_event(topic, payload)
         else:
             tokens = topic.split("/")
             if len(tokens) == 3 and tokens[2] == "__agentInfo__":
@@ -1240,64 +2184,60 @@ class VrpcClient(EventEmitter):
         # an id may be any JSON value, not each of them can be looked up
         if not isinstance(call_id, (str, int, float)):
             return
-        pending = self._pending_calls.pop(call_id, None) or self._promises.pop(call_id, None)
-        if pending:
-            future, agent = pending
+        waiting = self._pending_calls.pop(call_id, None) or self._promises.pop(call_id, None)
+        if waiting:
+            future = waiting.future
             if future.done():
                 return
             error = payload.get("e")
             if error is not None:
-                # agents of other languages and older ones send a plain
-                # string for an error (MSG-7)
-                text = error.get("message") if isinstance(error, dict) else error
-                future.set_exception(RuntimeError(text or "Unknown remote error"))
+                future.set_exception(
+                    RemoteError(error, waiting.agent, waiting.context, waiting.function)
+                )
                 return
             result = payload.get("r")
             if isinstance(result, str) and result.startswith("__p__"):
                 # pending until the message with that id (CALL-7)
                 second = asyncio.get_running_loop().create_future()
-                self._promises[result] = (second, agent)
+                self._promises[result] = waiting._replace(future=second)
                 future.set_result(second)
             else:
                 future.set_result(result)
         elif call_id in self._pending_callbacks:
             callback, info = self._pending_callbacks.pop(call_id)
-            if "a" in payload:
-                self._call_back(callback, payload["a"])
-            elif payload.get("e") is not None:
+            if payload.get("e") is not None:
                 # what the callback was called with could not be sent (CALL-10)
                 self.emit("undelivered", call_id, payload["e"], info)
+            else:
+                self._call_back(callback, payload.get("a"))
 
-    def _handle_event(self, subscription_id, payload):
+    def _handle_event(self, topic, payload):
         """An event of a subscription, or a notice about it"""
-        subscription = self._subscriptions.get(subscription_id)
+        subscription = self._subscriptions.get(topic)
         if not subscription:
             return
-        declaration = subscription.declaration
-        info = self._info(declaration)
-        if "a" in payload:
-            args = payload["a"] if isinstance(payload["a"], list) else []
-            if declaration.is_call_all and args and args[0] in declaration.stopped:
-                return
-            self._call_back(subscription.callback, args)
-        elif isinstance(payload.get("end"), dict):
+        info = self._subscription_info(subscription)
+        end = payload.get("end")
+        if end:
             # Somebody decided that it ended: it stays ended until it is
-            # declared anew (EV-17). A subscription of all instances goes on
-            # at the others.
-            end = payload["end"]
-            context = end.get("context")
-            if declaration.is_call_all:
-                declaration.stopped.add(context)
-            else:
-                self._subscriptions.pop(subscription.id, None)
-                declaration.subscriptions.remove(subscription)
-                if not declaration.subscriptions:
-                    self._declarations.pop(declaration.key, None)
-            info = {**info, "context": context, "failed": bool(end.get("failed"))}
+            # declared anew (EV-17). A subscription of all instances lives
+            # on at the others.
+            end = end if isinstance(end, dict) else {}
+            if not subscription.is_call_all:
+                self._drop_subscription(subscription)
+            info = {**info, "context": end.get("context"), "failed": bool(end.get("failed"))}
             self.emit("ended", subscription.id, end.get("reason"), end.get("by"), info)
-        elif payload.get("e") is not None:
+            return
+        if payload.get("e") is not None:
             # an event that could not be sent: the subscription stays (EV-22)
             self.emit("undelivered", subscription.id, payload["e"], info)
+            return
+        args = payload.get("a")
+        if subscription.withdrawn and isinstance(args, list) and args:
+            # an event of all instances names its instance first
+            if args[0] in subscription.withdrawn:
+                return
+        self._call_back(subscription.callback, args)
 
     def _handle_probe(self, payload):
         """
@@ -1316,7 +2256,7 @@ class VrpcClient(EventEmitter):
             self._spawn(self._publish_presence())
 
     async def _publish_presence(self):
-        with suppress(aiomqtt.MqttError):
+        with suppress(aiomqtt.MqttError, AttributeError):
             await self._client.publish(
                 f"{self._connection_id}/{_CLIENT_INFO}",
                 self._presence("online"),
@@ -1324,68 +2264,100 @@ class VrpcClient(EventEmitter):
             )
 
     def _handle_agent_info(self, agent, payload, is_retained):
-        was_online = self._agents.get(agent, {}).get("status") == "online"
-        self._agents[agent].update(payload)
-        status = payload.get("status")
+        status, version = payload.get("status"), payload.get("v")
+        self._agents[agent].update(
+            status=status,
+            hostname=payload.get("hostname"),
+            version=payload.get("version"),
+            # the agent's protocol version, none before 3
+            v=version,
+        )
         if status == "offline":
-            # its will, or its goodbye: what it held and what it still owed
-            # is lost (CL-9)
-            self._fail_pending(RuntimeError(f"Agent '{agent}' went offline"), agent)
-            self._lose(
-                [d for d in self._declarations.values() if d.agent == agent],
-                "agentOffline",
-            )
-        elif status == "online":
-            if not is_retained and was_online:
-                # a new connection, which knows nothing of a promise
-                self._fail_pending(RuntimeError(f"Agent '{agent}' started anew"), agent)
-            self._spawn(self._heal(agent))
-        self.emit("agent", {"domain": self.domain, "agent": agent, **payload})
+            # its will, or its goodbye: the promises it still owed are
+            # lost, and what it held (CL-9)
+            self._lose_answers("the agent went offline", agent, only_second=True)
+            self._lose_agent(agent, version)
+        else:
+            if not is_retained:
+                # An agent announces itself from a new connection only (what
+                # is retained is old news a subscription brings): the
+                # promises its former connection was to answer are gone
+                self._lose_answers("the agent connected anew", agent, only_second=True)
+            self._redeclare_to(agent)
+            self._flush_withdrawals(agent)
+        self.emit(
+            "agent",
+            {
+                "domain": self.domain,
+                "agent": agent,
+                "status": status,
+                "hostname": payload.get("hostname"),
+                "version": payload.get("version"),
+            },
+        )
 
     def _handle_class_info(self, agent, class_name, payload):
-        old_info = self._agents[agent]["classes"].get(class_name, {})
+        old_info = self._agents[agent]["classes"].get(class_name)
+        new_instances = payload.get("instances") or []
+        old_instances = (old_info.get("instances") or []) if old_info else []
+        removed = [name for name in old_instances if name not in new_instances]
+        added = [name for name in new_instances if name not in old_instances]
         self._agents[agent]["classes"][class_name] = payload
-        new_instances = set(payload.get("instances", []))
-        old_instances = set(old_info.get("instances", []))
-        added = list(new_instances - old_instances)
-        removed = list(old_instances - new_instances)
-        where = {"domain": self.domain, "agent": agent, "className": class_name}
+        where = {
+            "domain": self.domain,
+            "agent": agent,
+            "className": payload.get("className"),
+        }
+        if removed:
+            self.emit("instanceGone", removed, where)
+            for name in removed:
+                self._clear_subscriptions(
+                    lost_instance=name, agent=agent, class_name=payload.get("className")
+                )
         if added:
             self.emit("instanceNew", added, where)
-        if removed:
-            self._lose(
-                [
-                    d
-                    for d in self._declarations.values()
-                    if d.agent == agent and d.class_name == class_name and d.instance in removed
-                ],
-                "instanceGone",
-            )
-            self.emit("instanceGone", removed, where)
-        self.emit("class", {"domain": self.domain, "agent": agent, **payload})
-
-    def _handle_cleared(self, topic):
-        """Forgets what an agent cleared: itself, or a class it no longer offers"""
-        tokens = topic.split("/")
-        if len(tokens) == 3 and tokens[2] == "__agentInfo__":
-            self._agents.pop(tokens[1], None)
-        elif len(tokens) == 4 and tokens[3].startswith("__classInfo"):
-            domain, agent, class_name, _ = tokens
-            if agent not in self._agents:
-                return
-            old_info = self._agents[agent]["classes"].pop(class_name, {})
-            if old_info.get("instances"):
-                where = {"domain": domain, "agent": agent, "className": class_name}
-                self.emit("instanceGone", list(old_info["instances"]), where)
+        self.emit(
+            "class",
+            {
+                **where,
+                "instances": payload.get("instances"),
+                "memberFunctions": payload.get("memberFunctions"),
+                "staticFunctions": payload.get("staticFunctions"),
+                "meta": payload.get("meta") or {},
+            },
+        )
 
     def _call_back(self, callback, args):
-        """Calls a function of the client's user, whose errors are not the client's"""
+        """
+        Calls a function of the client's user, whose errors are not the
+        client's. One that is to be awaited runs next to the messages.
+        """
         try:
-            callback(*(args if isinstance(args, list) else []))
+            result = callback(*(args if isinstance(args, list) else []))
+            if asyncio.iscoroutine(result):
+                self._spawn(self._run_callback(result))
+        except Exception as e:
+            logger.error(f"A callback raised: {e}", exc_info=True)
+
+    @staticmethod
+    async def _run_callback(coroutine):
+        try:
+            await coroutine
         except Exception as e:
             logger.error(f"A callback raised: {e}", exc_info=True)
 
     def _create_mqtt_client_id(self) -> str:
-        client_info = f"{platform.machine()}{os.path.expanduser('~')}{platform.node()}"
-        md5 = hashlib.md5(client_info.encode()).hexdigest()[:12]
-        return f"vc3{self._instance}{md5}"
+        """vc3, what is unique to this client, and a hash of where it runs"""
+        client_info = "".join(
+            [
+                platform.machine(),
+                os.path.expanduser("~"),
+                platform.node(),
+                f"{uuid.getnode():012x}",
+                sys.platform,
+                platform.release(),
+                platform.system(),
+            ]
+        )
+        # 3 + 8 + 12 = 23, the longest client id every broker takes
+        return f"vc3{self._instance}{create_hash(client_info, 12)}"

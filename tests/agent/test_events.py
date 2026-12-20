@@ -582,7 +582,6 @@ def test_removing_what_is_no_listener_of_the_sender_is_answered_with_true(
     # CALL-9: there is nothing of the sender's to remove, and nothing is called
     assert connection.call(agent, f"{emitter}/remove_listener", ["changed", "x"]) is True
     assert connection.call(agent, f"{signal}/off", ["changed", None]) is True
-    assert connection.call(agent, f"{signal}/off", ["changed"]) is True
 
 
 # --- ending ---

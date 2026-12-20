@@ -143,7 +143,9 @@ async def test_vrpc_off_ends_what_a_listener_hears(signal):
     await signal.vrpc_on("on_value", heard)
     await signal.set_value(5)
     await heard.times(1)
-    signal.vrpc_off(heard)
+    # all this client subscribed of that function on the instance
+    assert await signal.vrpc_off("on_value") is True
+    assert await signal.vrpc_off("on_value") is False
     await signal.set_value(6)
     await signal.handlers()
     await asyncio.sleep(0.2)
@@ -181,7 +183,8 @@ async def test_a_listener_of_an_event_emitter_is_removed(client):
     heard = Heard()
     await emitter.on("changed", heard)
     assert await emitter.count("changed") == 1
-    await emitter.off("changed", heard)
+    # (an emitter of pyee has no off)
+    await emitter.remove_listener("changed", heard)
     assert await emitter.count("changed") == 0
 
 

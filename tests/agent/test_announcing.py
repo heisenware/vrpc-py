@@ -148,7 +148,6 @@ def test_the_full_class_info_carries_what_the_docstrings_say(agent, connection):
                 "optional": False,
                 "description": "the new size",
                 "type": "int",
-                "default": None,
             }
         ],
         "ret": {"description": "the size it had", "type": "int"},
@@ -180,7 +179,8 @@ def test_instances_the_program_made_before_it_served_are_listed(
     agent = start_agent(env={"TEST_CREATE": "Calc:second,Calc:first,Slow:slow"})
     for concise in (True, False):
         info = connection.class_info(agent, "Calc", concise=concise)
-        assert info["instances"] == ["first", "second"]
+        # in the order they were made
+        assert info["instances"] == ["second", "first"]
     assert connection.class_info(agent, "Slow")["instances"] == ["slow"]
     assert connection.call(agent, "Calc/first/add", [2]) == 2
 

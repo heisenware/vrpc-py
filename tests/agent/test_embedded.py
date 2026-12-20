@@ -3,6 +3,7 @@
 import asyncio
 import platform
 import re
+import sys
 from contextlib import suppress
 
 import aiomqtt
@@ -10,6 +11,7 @@ import pytest
 
 from tests.harness import Broker, Elsewhere, eventually, free_port, in_thread, unique
 from vrpc import VrpcAdapter, VrpcAgent
+from vrpc._mqtt import create_hash
 
 pytestmark = pytest.mark.usefixtures("clean_adapter")
 
@@ -37,44 +39,41 @@ def guarded():
     broker.end()
 
 
-@pytest.fixture
-async def serve(broker, start_fake_broker):
-    """
-    Serves agents in the loop of the test: serve(broker=<the shared one>,
-    **options) returns the agent, the task that serves it and where it is
-    for the harness. What needs an answer from it registers Foo first.
-    """
-    tasks = []
-
-    async def start(broker=broker, **options):
-        options.setdefault("agent", unique("embedded"))
-        agent = VrpcAgent(broker=broker.url, domain="test", **options)
-        connected = asyncio.Event()
-        agent.on("connect", connected.set)
-        tasks.append(asyncio.create_task(agent.serve()))
-        await asyncio.wait_for(connected.wait(), 5)
-        return agent, tasks[-1], Elsewhere(agent.agent, sync="Foo/version")
-
-    yield start
-    for task in tasks:
-        task.cancel()
-        with suppress(asyncio.CancelledError, aiomqtt.MqttError):
-            await task
-
-
 def test_a_domain_or_an_agent_with_a_reserved_character_is_refused():
     # TOP-1
+    # in the words of vrpc-js
     for character in "+/#*":
-        with pytest.raises(ValueError, match="Domain must NOT contain"):
+        with pytest.raises(ValueError) as refusal:
             VrpcAgent(domain=f"do{character}main")
-        with pytest.raises(ValueError, match="Agent must NOT contain"):
+        assert str(refusal.value) == (
+            'The domain must NOT contain any of those characters: "+", "/", "#", "*"'
+        )
+        with pytest.raises(ValueError) as refusal:
             VrpcAgent(agent=f"age{character}nt")
+        assert str(refusal.value) == (
+            'The agent must NOT contain any of those characters: "+", "/", "#", "*"'
+        )
 
 
 def test_an_agent_needs_a_domain():
     for domain in (None, ""):
-        with pytest.raises(ValueError, match="Domain must be specified"):
+        with pytest.raises(ValueError, match="The domain must be specified"):
             VrpcAgent(domain=domain)
+
+
+def test_an_agent_needs_a_name_or_none_at_all():
+    with pytest.raises(ValueError, match="The agent must be specified"):
+        VrpcAgent(agent="")
+    assert VrpcAgent(agent=None).agent == VrpcAgent().agent
+
+
+@pytest.mark.parametrize("window", [-1, "90", None, True, float("nan")], ids=repr)
+def test_a_presence_window_is_a_number_of_seconds(window):
+    with pytest.raises(ValueError) as refusal:
+        VrpcAgent(domain="test", presence_window=window)
+    assert str(refusal.value) == (
+        "The presence window must be a number of seconds, 0 or more"
+    )
 
 
 def test_an_agent_without_options_serves_the_public_domain():
@@ -83,12 +82,25 @@ def test_an_agent_without_options_serves_the_public_domain():
     assert agent.broker == "mqtts://broker.hivemq.com:8883"
 
 
-def test_an_agent_without_a_name_is_named_after_where_it_runs():
+def test_an_agent_without_a_name_is_named_after_where_it_runs(tmp_path, monkeypatch):
+    # as vrpc-js does: <user>-<installation id>@<hostname>-<platform>-py
     name = VrpcAgent().agent
-    host, system = re.escape(platform.node()), platform.system().lower()
-    assert re.fullmatch(rf".+-[0-9a-f]{{4}}@{host}-{system}-py", name)
-    # and has that name whenever it is started there
+    host = re.escape(platform.node())
+    assert re.fullmatch(rf".+-[0-9a-f]{{4}}@{host}-{sys.platform}-py", name)
+    # the same however and from wherever it is started
+    monkeypatch.chdir(tmp_path)
     assert VrpcAgent().agent == name
+
+
+def test_the_mqtt_client_id_follows_from_domain_and_agent():
+    # the hash of vrpc-js: an agent of the same name takes over the session,
+    # whatever language either is written in (TOP-2)
+    assert VrpcAgent(domain="test", agent="agent1").mqtt_client_id == (
+        "va3" + create_hash("testagent1")
+    )
+    assert create_hash("testagent1") == "0bf2ea3b2b969a99"
+    assert create_hash("") == "000015050000cde7"
+    assert create_hash("testagent1", 4) == "0bf2"
 
 
 @pytest.mark.parametrize("broker", ["nowhere", "http://host", "mqtt://", "mqtt://h:x"])
@@ -101,10 +113,15 @@ async def test_an_agent_whose_broker_is_not_there_keeps_trying():
     # as vrpc-js does: it tells that it is offline, and tries again
     agent = VrpcAgent(broker=f"mqtt://127.0.0.1:{free_port()}", domain="test", agent="a")
     told = []
-    for event in ("connect", "offline", "reconnect"):
+    for event in ("connect", "close", "offline", "reconnect"):
         agent.on(event, lambda event=event: told.append(event))
     serving = asyncio.ensure_future(agent.serve())
-    await eventually(lambda: told[:3] == ["offline", "reconnect", "offline"], "it", 5)
+    # offline once for the outage, however often the broker is tried
+    await eventually(
+        lambda: told[:5] == ["offline", "close", "reconnect", "close", "reconnect"],
+        "it",
+        8,
+    )
     assert not serving.done()
     await agent.end()
     await asyncio.wait_for(serving, 2)
@@ -247,7 +264,7 @@ async def test_client_gone_tells_which_connection_left(serve, connect, connectio
     agent, _, where = await serve()
     await in_thread(connection.ready, where)
     gone = []
-    agent.on("clientGone", gone.append)
+    agent.on("clientGone", lambda id, info: gone.append((id, info)))
     caller, creator = connect(), connect()
     await in_thread(creator.create, where, "Foo", name="theirs")
     assert await in_thread(caller.call, where, "Foo/theirs/ping") == "pong"
@@ -256,7 +273,29 @@ async def test_client_gone_tells_which_connection_left(serve, connect, connectio
     assert gone == []
     await in_thread(creator.end)
     await eventually(lambda: gone, "the agent to notice", 3)
-    assert gone == [creator.id]
+    # (a connection that never said who it belongs to)
+    assert gone == [(creator.id, {"clientId": None})]
+
+
+async def test_client_gone_tells_who_the_connection_belonged_to(
+    serve, connect, connection
+):
+    # all connections of one identity share the client id
+    VrpcAdapter.register(Foo)
+    agent, _, where = await serve()
+    await in_thread(connection.ready, where)
+    gone = []
+    agent.on("clientGone", lambda id, info: gone.append((id, info)))
+    creator = connect()
+    await in_thread(creator.create, where, "Foo", name="theirs")
+    await in_thread(creator.settle, where)
+    await in_thread(
+        creator.publish,
+        f"{creator.id}/__clientInfo__",
+        {"status": "offline", "clientId": "test/host/somebody"},
+    )
+    await eventually(lambda: gone, "the agent to notice", 3)
+    assert gone == [(creator.id, {"clientId": "test/host/somebody"})]
 
 
 async def test_client_gone_is_emitted_for_a_listener_that_left(
@@ -267,7 +306,7 @@ async def test_client_gone_is_emitted_for_a_listener_that_left(
     await in_thread(connection.ready, where)
     await in_thread(connection.create, where, "Foo", name="foo")
     gone = []
-    agent.on("clientGone", gone.append)
+    agent.on("clientGone", lambda id, info: gone.append(id))
     listener = connect()
     await in_thread(
         listener.call, where, "Foo/foo/on", ["changed", listener.subscription()]

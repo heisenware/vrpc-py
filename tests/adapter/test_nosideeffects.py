@@ -52,8 +52,18 @@ def test_meta_at_registration_merges_over_the_docstrings():
     )
     meta = VrpcAdapter.get_meta_data("Sensor")
     assert meta["status"] == {"nosideeffects": True}
-    assert meta["read"]["nosideeffects"] is False
+    # only a function that is declared free of side effects says so
+    assert "nosideeffects" not in meta["read"]
     assert meta["read"]["description"] == "The latest reading."
+
+
+def test_meta_that_says_nothing_is_not_published():
+    VrpcAdapter.register(
+        Sensor, meta={"status": {"nosideeffects": False}, "calibrate": {}}
+    )
+    meta = VrpcAdapter.get_meta_data("Sensor")
+    assert "status" not in meta
+    assert meta["calibrate"]["description"] == "Shifts every later reading."
 
 
 def test_meta_declares_a_registered_instance_and_only_what_it_publishes():
@@ -64,7 +74,11 @@ def test_meta_declares_a_registered_instance_and_only_what_it_publishes():
         meta={"read": {"nosideeffects": True}, "_secret": {"nosideeffects": True}},
     )
     info = info_of("Probe")
-    assert info["meta"] == {"read": {"nosideeffects": True}}
+    # with what the docstrings of its class say
+    assert info["meta"]["read"]["nosideeffects"] is True
+    assert info["meta"]["read"]["description"] == "The latest reading."
+    assert "_secret" not in info["meta"]
+    assert "__createShared__" not in info["meta"]
     assert nosideeffects(info, "read") is True
     assert nosideeffects(info, "calibrate") is False
 

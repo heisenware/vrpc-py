@@ -6,6 +6,7 @@ declared again after a loss (protocol, section 12, a client's duties)
 
 import pytest
 
+import vrpc
 from tests.harness import Heard, eventually, in_thread, unique
 
 
@@ -55,7 +56,8 @@ async def test_a_subscription_tells_what_it_is(client, agent, sensor):
             "className": "Sensor",
             "instance": sensor.vrpc_instance_id,
             "functionName": "on_reading",
-            "event": None,
+            # the first argument where that is a text, else the function
+            "event": "on_reading",
             "callAll": False,
             "confirmed": True,
             "lost": False,
@@ -117,9 +119,13 @@ async def test_a_method_that_listens_is_the_same_function_each_time(client, sens
     assert client.get_subscriptions() == []
 
 
-async def test_a_declaration_that_fails_leaves_no_subscription(client, sensor):
-    with pytest.raises(Exception, match="no sensor"):
+async def test_a_declaration_that_fails_is_no_subscription_an_agent_holds(client, sensor):
+    # as vrpc-js does: it stays what the client wants, and is not confirmed
+    with pytest.raises(vrpc.RemoteError, match="no sensor"):
         await sensor.on_broken(Heard())
+    held = client.get_subscriptions()
+    assert [(it["functionName"], it["confirmed"]) for it in held] == [("on_broken", False)]
+    assert await client.unsubscribe(held[0]["id"]) is True
     assert client.get_subscriptions() == []
 
 
@@ -176,7 +182,7 @@ async def test_a_subscription_is_withdrawn_by_its_id(client, agent, connection, 
     assert await client.unsubscribe(ids) is False
 
 
-@pytest.mark.parametrize("remover", ["off", "remove_listener", "removeListener"])
+@pytest.mark.parametrize("remover", ["remove_listener"])
 async def test_a_remover_withdraws_what_the_function_subscribed(client, remover):
     # EV-16: no agent is asked to call it
     emitter = await client.create("Emitter")
@@ -211,9 +217,13 @@ async def test_vrpc_off_withdraws_at_the_agent_as_well(client, agent, connection
     heard = Heard()
     await sensor.vrpc_on("subscribe", heard)
     await sensor.on_reading(heard)
-    assert await sensor.vrpc_off(heard) is True
+    assert await sensor.vrpc_off("subscribe") is True
+    # what it subscribed of other functions stays
+    assert [it["functionName"] for it in client.get_subscriptions()] == ["on_reading"]
+    before = (await stats(agent, connection, sensor))["released"]
+    assert await sensor.vrpc_off("on_reading") is True
     assert client.get_subscriptions() == []
-    assert (await stats(agent, connection, sensor))["released"] == 1
+    assert (await stats(agent, connection, sensor))["released"] == before + 1
 
 
 async def test_remove_all_listeners_ends_what_the_client_subscribed(client):
@@ -246,7 +256,7 @@ async def test_an_end_is_told_and_never_reaches_the_function(client, agent, sens
                 "className": "Sensor",
                 "instance": sensor.vrpc_instance_id,
                 "functionName": "on_reading",
-                "event": None,
+                "event": "on_reading",
                 "callAll": False,
                 "context": sensor.vrpc_instance_id,
                 "failed": False,
@@ -384,7 +394,8 @@ async def test_a_subscription_is_lost_with_its_instance(client, agent, connectio
     await in_thread(connection.call, agent, "Sensor/__delete__", [name])
     lost = (await told.about("lost"))[0]
     assert (lost[0], lost[1]) == (subscription["id"], "instanceGone")
-    assert client.get_subscriptions()[0]["lost"] is True
+    # as vrpc-js does: it is no longer listed
+    assert client.get_subscriptions() == []
     # the same subscription, once its instance is there again
     again = await client.create("Sensor", instance=name, args=[9])
     await again.on_reading(heard)

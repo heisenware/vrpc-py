@@ -7,6 +7,12 @@ import pytest
 from tests.harness import PROTOCOL, error_message, unique, until
 
 
+def compact(value):
+    """A value as an error message quotes it, as JSON.stringify writes it"""
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+
+
+
 def lists(name):
     return lambda info: name in info["instances"]
 
@@ -95,9 +101,9 @@ def test_a_create_without_a_name_is_answered_with_an_error(agent, connection):
 def test_a_name_that_cannot_name_an_instance_is_refused(agent, connection, name):
     # TOP-4, INST-2
     answer = connection.request(agent, "Calc/__createShared__", [name])
-    assert error_message(answer) == f"Invalid instance name: {json.dumps(name)}"
+    assert error_message(answer) == f"Invalid instance name: {compact(name)}"
     answer = connection.request(agent, "Calc/__createIsolated__", [name])
-    assert error_message(answer) == f"Invalid instance name: {json.dumps(name)}"
+    assert error_message(answer) == f"Invalid instance name: {compact(name)}"
 
 
 @pytest.mark.parametrize("name", ["Calc", "Signal"])

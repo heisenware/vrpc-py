@@ -3,9 +3,16 @@ Calling every shared instance of a class with one request, or those a
 selection names (protocol, section 11)
 """
 
+import json
 import pytest
 
 from tests.harness import RemoteError
+
+
+def compact(value):
+    """A value as an error message quotes it, as JSON.stringify writes it"""
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+
 
 
 def of(results, names):
@@ -245,7 +252,7 @@ def test_what_is_no_selection_is_an_error(plant, connection, selection):
     with pytest.raises(RemoteError) as failure:
         connection.call(plant, "Calc/__callMatching__", [selection, "value"])
     assert str(failure.value) == (
-        f"Invalid selection: {json.dumps(selection)} (a pattern or a list of them)"
+        f"Invalid selection: {compact(selection)} (a pattern or a list of them)"
     )
 
 

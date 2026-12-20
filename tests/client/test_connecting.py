@@ -11,6 +11,20 @@ from tests.harness import CLIENT_PROTOCOL, Broker, eventually, free_port, in_thr
 from vrpc import VrpcClient
 
 
+def announce(broker, client_qos=0):
+    """Has a fake broker tell of an agent nobody that offers Calc.version"""
+    info = {"status": "online", "hostname": "elsewhere", "version": "", "v": 4}
+    broker.deliver("test/nobody/__agentInfo__", info, retain=True)
+    offered = {
+        "className": "Calc",
+        "instances": [],
+        "memberFunctions": [],
+        "staticFunctions": ["version"],
+        "v": 4,
+    }
+    broker.deliver("test/nobody/Calc/__classInfoConcise__", offered, retain=True)
+
+
 @pytest.fixture(scope="module")
 def guarded():
     """A broker that wants a name and a password"""
@@ -21,18 +35,30 @@ def guarded():
 
 def test_a_client_needs_a_domain():
     for domain in (None, ""):
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="The domain must be specified"):
             VrpcClient(domain=domain)
 
 
-def test_a_domain_or_an_agent_with_a_reserved_character_is_refused():
-    # TOP-1
+def test_a_name_with_a_reserved_character_is_refused():
+    # TOP-1, in the words of vrpc-js
     for character in "+/#*":
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError) as refusal:
             VrpcClient(domain=f"do{character}main")
+        assert str(refusal.value) == (
+            'The domain must NOT contain any of those characters: "+", "/", "#", "*"'
+        )
     for character in "+/#":
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError) as refusal:
             VrpcClient(domain="test", agent=f"age{character}nt")
+        assert str(refusal.value) == (
+            'The agent must NOT contain any of those characters: "+", "/", "#"'
+        )
+    for character in "+/#$":
+        with pytest.raises(ValueError) as refusal:
+            VrpcClient(domain="test", identity=f"an{character}na")
+        assert str(refusal.value) == (
+            'The identity must NOT contain any of those characters: "+", "/", "#", "$"'
+        )
 
 
 def test_a_connection_id_is_domain_mqtt_client_id_and_a_secret():
@@ -41,8 +67,15 @@ def test_a_connection_id_is_domain_mqtt_client_id_and_a_secret():
     domain, mqtt_client_id, secret = client.get_connection_id().split("/")
     assert domain == "test"
     assert mqtt_client_id == client.mqtt_client_id
-    assert re.fullmatch(r"[A-Za-z0-9_-]{16,}", secret)
-    assert re.fullmatch(r"[^/+#]{1,23}", mqtt_client_id)
+    assert re.fullmatch(r"[A-Za-z0-9_-]{16}", secret)
+    # as vrpc-js builds it: what is unique to the client, and where it runs
+    assert re.fullmatch(r"vc3[A-Za-z0-9_-]{8}[0-9a-f]{12}", mqtt_client_id)
+
+
+def test_the_clients_of_a_host_differ_in_the_middle_of_their_mqtt_client_ids():
+    one, two = (VrpcClient(domain="test").mqtt_client_id for _ in range(2))
+    assert one[11:] == two[11:]
+    assert one[3:11] != two[3:11]
 
 
 def test_two_clients_have_connection_ids_and_secrets_of_their_own():
@@ -55,7 +88,13 @@ def test_a_client_may_choose_its_mqtt_client_id():
     client = VrpcClient(domain="test", mqtt_client_id="hmi-3")
     assert client.get_connection_id().startswith("test/hmi-3/")
     for bad in ("a/b", "a+b", "a#b"):
-        with pytest.raises(ValueError, match="one topic level"):
+        with pytest.raises(ValueError) as refusal:
+            VrpcClient(domain="test", mqtt_client_id=bad)
+        assert str(refusal.value) == (
+            'The mqtt_client_id must NOT contain any of those characters: "+", "/", "#"'
+        )
+    for bad in ("", 5):
+        with pytest.raises(ValueError, match="must be a non-empty string"):
             VrpcClient(domain="test", mqtt_client_id=bad)
 
 
@@ -95,29 +134,62 @@ def test_a_broker_that_is_no_url_is_refused(broker):
         VrpcClient(domain="test", broker=broker)
 
 
-async def test_connecting_fails_when_the_broker_is_not_there():
-    client = VrpcClient(domain="test", broker=f"mqtt://127.0.0.1:{free_port()}")
-    with pytest.raises(aiomqtt.MqttError):
-        await asyncio.wait_for(client.connect(), 5)
-    await client.end()
+async def test_connecting_fails_when_no_connection_stands_in_time():
+    # as vrpc-js does: the broker is tried again and again, as long as
+    # [timeout]
+    client = VrpcClient(
+        domain="test", broker=f"mqtt://127.0.0.1:{free_port()}", timeout=2.5
+    )
+    told = []
+    for event in ("connect", "close", "offline", "reconnect"):
+        client.on(event, lambda event=event: told.append(event))
+    started = asyncio.get_running_loop().time()
+    with pytest.raises(TimeoutError) as failure:
+        await client.connect()
+    assert 2.4 < asyncio.get_running_loop().time() - started < 4
+    assert str(failure.value) == "Connection trial timed out (> 2.5 s)"
+    # what kept it from connecting last
+    assert isinstance(failure.value.__cause__, aiomqtt.MqttError)
+    # offline once for the outage, however often the broker was tried
+    assert told[:5] == ["offline", "close", "reconnect", "close", "reconnect"]
+    assert told.count("offline") == 1
+
+
+async def test_a_client_that_failed_to_connect_tries_no_more():
+    client = VrpcClient(
+        domain="test", broker=f"mqtt://127.0.0.1:{free_port()}", timeout=1.5
+    )
+    tries = []
+    client.on("reconnect", lambda: tries.append(True))
+    with pytest.raises(TimeoutError):
+        await client.connect()
+    tried = len(tries)
+    await asyncio.sleep(2.5)
+    assert len(tries) == tried
 
 
 async def test_connecting_fails_when_the_broker_refuses_the_login(guarded):
     client = VrpcClient(
-        domain="test", broker=guarded.url, username="Erwin", password="wrong"
+        domain="test",
+        broker=guarded.url,
+        username="Erwin",
+        password="wrong",
+        timeout=1,
     )
     errors = []
     client.on("error", errors.append)
-    # the broker's answer, with its code
-    with pytest.raises(aiomqtt.MqttCodeError):
-        await asyncio.wait_for(client.connect(), 5)
-    assert len(errors) == 1
-    await client.end()
+    with pytest.raises(TimeoutError) as failure:
+        await client.connect()
+    # the broker's answer, with its code, is told as it comes
+    assert isinstance(errors[0], aiomqtt.MqttCodeError)
+    assert failure.value.__cause__ is errors[-1]
 
 
 async def test_a_client_that_failed_to_connect_can_try_again(agent, broker):
-    client = VrpcClient(domain="test", broker=f"mqtt://127.0.0.1:{free_port()}")
-    with pytest.raises(aiomqtt.MqttError):
+    client = VrpcClient(
+        domain="test", broker=f"mqtt://127.0.0.1:{free_port()}", timeout=1
+    )
+    with pytest.raises(TimeoutError):
         await client.connect()
     client._connection["port"] = broker.port
     await client.connect()
@@ -129,7 +201,7 @@ async def test_a_client_that_keeps_trying_connects_once_its_broker_is_there(agen
     # as vrpc-js does with keepTrying: it tells that it is offline meanwhile
     broker = Broker()
     try:
-        client = VrpcClient(domain="test", broker=broker.url)
+        client = VrpcClient(domain="test", broker=broker.url, timeout=30)
         told = []
         for event in ("connect", "offline", "reconnect"):
             client.on(event, lambda event=event: told.append(event))
@@ -142,6 +214,66 @@ async def test_a_client_that_keeps_trying_connects_once_its_broker_is_there(agen
         await client.end()
     finally:
         broker.end()
+
+
+async def test_a_client_that_keeps_trying_does_so_beyond_the_timeout(agent):
+    # connect() still fails in time, the client goes on in the background
+    broker = Broker()
+    try:
+        client = VrpcClient(domain="test", broker=broker.url, timeout=1)
+        connected = asyncio.Event()
+        client.on("connect", connected.set)
+        with pytest.raises(TimeoutError, match=r"Connection trial timed out \(> 1 s\)"):
+            await client.connect(keep_trying=True)
+        await in_thread(broker.start)
+        await asyncio.wait_for(connected.wait(), 10)
+        # which is to be connected
+        await client.connect()
+        await client.end()
+    finally:
+        broker.end()
+
+
+async def test_connecting_again_waits_for_the_connection_that_is_being_tried():
+    broker = Broker()
+    try:
+        client = VrpcClient(domain="test", broker=broker.url, timeout=1)
+        tries = []
+        client.on("reconnect", lambda: tries.append(True))
+        with pytest.raises(TimeoutError):
+            await client.connect(keep_trying=True)
+        client.timeout = 30
+        waiting = asyncio.ensure_future(client.connect(keep_trying=True))
+        await asyncio.sleep(0.5)
+        assert not waiting.done()
+        await in_thread(broker.start)
+        await asyncio.wait_for(waiting, 10)
+        # one connection, not two
+        assert client._is_connected
+        await client.end()
+    finally:
+        broker.end()
+
+
+async def test_a_refused_client_tries_new_credentials_at_once(guarded):
+    # instead of waiting out a back-off that doubles with every refusal
+    client = VrpcClient(
+        domain="test",
+        broker=guarded.url,
+        username="Erwin",
+        password="wrong",
+        timeout=1,
+    )
+    errors = []
+    client.on("error", errors.append)
+    connected = asyncio.Event()
+    client.on("connect", connected.set)
+    with pytest.raises(TimeoutError):
+        await client.connect(keep_trying=True)
+    await eventually(lambda: len(errors) == 3, "three refusals", 10)
+    client.update_credentials(password="12345")
+    await asyncio.wait_for(connected.wait(), 2)
+    await client.end()
 
 
 async def test_a_client_logs_in_with_username_and_password(
@@ -184,11 +316,9 @@ async def test_the_will_of_a_client_says_that_its_connection_is_gone(
     client = await start_client(broker)
     will = broker.all("connect")[0]["will"]
     assert will["topic"] == f"{client.get_connection_id()}/__clientInfo__"
-    assert will["json"] == {
-        "status": "offline",
-        "clientId": client.get_client_id(),
-        "v": CLIENT_PROTOCOL,
-    }
+    # (as vrpc-js sets it)
+    assert will["json"] == {"status": "offline", "clientId": client.get_client_id()}
+    assert will["retain"] is False
     assert broker.all("connect")[0]["client_id"] == client.mqtt_client_id
 
 
@@ -242,7 +372,8 @@ async def test_requests_are_sent_with_best_effort_by_default(
 ):
     broker = start_fake_broker()
     client = await start_client(broker, timeout=1)
-    with pytest.raises(Exception):
+    announce(broker)
+    with pytest.raises(TimeoutError):
         await client.call_static("Calc", "version", agent="nobody")
     assert broker.on("test/nobody/Calc/__static__/version")[0]["qos"] == 0
 
@@ -252,7 +383,8 @@ async def test_without_best_effort_requests_are_sent_with_qos_1(
 ):
     broker = start_fake_broker()
     client = await start_client(broker, timeout=1, best_effort=False)
-    with pytest.raises(Exception):
+    announce(broker)
+    with pytest.raises(TimeoutError):
         await client.call_static("Calc", "version", agent="nobody")
     assert broker.on("test/nobody/Calc/__static__/version")[0]["qos"] == 1
 

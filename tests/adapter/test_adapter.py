@@ -33,8 +33,8 @@ def test_manual_registration_of_a_class_given_a_class():
 
 
 def test_manual_registration_of_a_class_given_a_path():
-    # pytest automatically makes the path relative to the root
-    VrpcAdapter.register("tests/adapter/fixtures/sample_class_doc.py")
+    # from where the file is that registers it
+    VrpcAdapter.register("fixtures/sample_class_doc.py")
     assert VrpcAdapter.get_available_classes() == ["SampleClassDoc"]
 
 
@@ -116,7 +116,7 @@ def test_deletion_of_an_instance():
 
 
 def test_documentation_parsing_for_parity_with_js():
-    VrpcAdapter.register("tests/adapter/fixtures/sample_class_doc.py")
+    VrpcAdapter.register("fixtures/sample_class_doc.py")
     meta = VrpcAdapter.get_meta_data("SampleClassDoc")
 
     assert sorted(list(meta.keys())) == sorted(
@@ -135,7 +135,7 @@ def test_documentation_parsing_for_parity_with_js():
     # Check original constructor parameter
     assert constructor_meta["params"][1]["name"] == "value"
     assert constructor_meta["params"][1]["type"] == "int"
-    assert constructor_meta["params"][1]["default"] == "0"
+    assert constructor_meta["params"][1]["defaultValue"] == "0"
     assert constructor_meta["params"][1]["optional"] is True
 
     # Check set_value metadata

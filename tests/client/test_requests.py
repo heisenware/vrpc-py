@@ -7,7 +7,8 @@ import asyncio
 
 import pytest
 
-from tests.harness import CLIENT_PROTOCOL, Heard, eventually, in_thread
+import vrpc
+from tests.harness import CLIENT_PROTOCOL, Heard, eventually, in_thread, unique
 
 
 def call(client, scripted, function="work", args=None):
@@ -73,8 +74,31 @@ async def test_a_promise_fails_when_its_agent_goes_offline(start_client, scripte
     scripted.answer(await scripted.request(), r="__p__work-1")
     await asyncio.sleep(0.1)
     scripted.status("offline")
-    with pytest.raises(Exception, match="went offline"):
+    with pytest.raises(ConnectionError) as failure:
         await asyncio.wait_for(calling, 3)
+    assert str(failure.value) == (
+        f'Function call "Thing::work()" on agent "{scripted.name}" lost its answer:'
+        " the agent went offline"
+    )
+
+
+async def test_a_call_without_an_answer_yet_outlasts_its_agent_going_offline(
+    start_client, scripted
+):
+    # as vrpc-js does: only what an agent promised is lost with it, a first
+    # answer runs into its timeout
+    client = await start_client(knows=scripted, timeout=1.5)
+    calling = call(client, scripted)
+    await scripted.request()
+    scripted.status("offline")
+    await asyncio.sleep(0.5)
+    assert not calling.done()
+    with pytest.raises(TimeoutError) as failure:
+        await calling
+    assert str(failure.value) == (
+        f'Function call "Thing::work()" on agent "{scripted.name}" timed out'
+        f' (> 1.5 s): agent "{scripted.name}" is offline'
+    )
 
 
 async def test_a_promise_fails_when_its_agent_starts_anew(start_client, scripted):
@@ -84,8 +108,12 @@ async def test_a_promise_fails_when_its_agent_starts_anew(start_client, scripted
     scripted.answer(await scripted.request(), r="__p__work-1")
     await asyncio.sleep(0.1)
     scripted.status("online", retain=False)
-    with pytest.raises(Exception, match="started anew"):
+    with pytest.raises(ConnectionError) as failure:
         await asyncio.wait_for(calling, 3)
+    assert str(failure.value) == (
+        f'Function call "Thing::work()" on agent "{scripted.name}" lost its answer:'
+        " the agent connected anew"
+    )
 
 
 async def test_a_promise_fails_when_the_client_ends(start_client, scripted):
@@ -164,7 +192,8 @@ async def test_a_listener_is_taken_back_with_a_remover_from_an_older_agent(
     start_client, start_scripted
 ):
     # VER-2: it knows no ids to withdraw by
-    scripted = start_scripted(v=3, instances=["thing-1"], functions=("on", "off_value", "on_value"))
+    functions = ("on", "off", "off_value", "on_value")
+    scripted = start_scripted(v=3, instances=["thing-1"], functions=functions)
     client = await start_client(knows=scripted)
     thing = await client.get_instance("thing-1")
     heard = Heard()
@@ -176,12 +205,14 @@ async def test_a_listener_is_taken_back_with_a_remover_from_an_older_agent(
     assert declared["a"] == ["changed", subscription["id"]]
     assert subscription["confirmed"] is False
 
+    # as vrpc-js does: the call of the remover itself, which carries the id
     withdrawing = asyncio.ensure_future(thing.off("changed", heard))
-    removed = await scripted.request("thing-1/removeListener")
+    removed = await scripted.request("thing-1/off")
     assert removed["a"] == ["changed", subscription["id"]]
     scripted.answer(removed, r=True)
     assert await withdrawing is True
     assert scripted.requests("__static__/__unsubscribe__") == []
+    assert client.get_subscriptions() == []
 
 
 async def test_the_twin_an_older_agent_lists_takes_a_listener_back(
@@ -259,7 +290,10 @@ async def test_the_selected_instances_of_an_older_agent_are_called_each(
             scripted.answer(request, e="stuck")
     assert await calling == [
         {"id": "line-1", "val": "LINE-1"},
-        {"id": "line-2", "err": {"message": "stuck"}},
+        {
+            "id": "line-2",
+            "err": {"message": f"[vrpc {scripted.name}-line-2-work]: stuck"},
+        },
     ]
     assert scripted.requests("press-1/work") == []
     assert scripted.requests("__static__/__callAll__") == []
@@ -272,7 +306,7 @@ async def test_selected_instances_of_an_older_agent_are_not_subscribed_at_once(
     # their events would not name their instance (ALL-3)
     scripted = start_scripted(v=3, instances=["line-1"], functions=("on_value",))
     client = await start_client(knows=scripted)
-    with pytest.raises(ValueError, match="cannot subscribe selected instances"):
+    with pytest.raises(RuntimeError, match="does not select instances for callbacks"):
         await client.call_all(
             "Thing", "on_value", [Heard()], agent=scripted.name, instances="line-*"
         )
@@ -292,17 +326,14 @@ async def test_the_entries_of_an_older_agent_read_as_those_of_protocol_4(
         {"id": "c", "val": None, "err": None},
     ]
     scripted.answer(request, r=entries)
-    assert await calling == [
-        {"id": "a", "val": 1},
-        {"id": "b", "err": {"message": "stuck"}},
-        {"id": "c"},
-    ]
+    # as vrpc-js does: as the agent sent them
+    assert await calling == entries
 
 
 async def test_an_agent_of_protocol_4_is_told_by_id_what_is_withdrawn(
     start_client, start_scripted
 ):
-    scripted = start_scripted(instances=["thing-1"], functions=("on",))
+    scripted = start_scripted(instances=["thing-1"], functions=("on", "off"))
     client = await start_client(knows=scripted)
     thing = await client.get_instance("thing-1")
     heard = Heard()
@@ -353,8 +384,141 @@ async def test_a_reserved_function_a_class_does_not_list_is_not_offered(
     await eventually(
         lambda: client.get_available_classes(scripted.name) == ["Thing"], "the class"
     )
-    with pytest.raises(ValueError, match="does not offer __createShared__"):
+    # as vrpc-js does: an agent subscribes what its class info lists, so the
+    # request reaches nobody, and the timeout says why
+    client.timeout = 1
+    with pytest.raises(TimeoutError) as failure:
         await client.create("Thing", agent=scripted.name)
-    with pytest.raises(ValueError, match="does not offer __delete__"):
+    assert str(failure.value) == (
+        f'Proxy creation for class "Thing" on agent "{scripted.name}" and domain'
+        f' "test" timed out (> 1 s): class "Thing" of agent "{scripted.name}" does'
+        " not offer __createShared__: its class info does not list it"
+    )
+    with pytest.raises(TimeoutError, match="does not offer __delete__: its class"):
         await client.delete("thing-1")
-    assert scripted.requests("__static__/__createShared__") == []
+
+
+# --- what a call says that got no answer ---
+
+
+async def test_an_answered_error_names_the_call_and_holds_what_the_agent_said(
+    start_client, scripted
+):
+    client = await start_client(knows=scripted)
+    calling = call(client, scripted)
+    scripted.answer(await scripted.request(), e={"message": "stuck", "cause": {"code": 7}})
+    with pytest.raises(vrpc.RemoteError) as failure:
+        await calling
+    assert str(failure.value) == f"[vrpc {scripted.name}-Thing-work]: stuck"
+    assert failure.value.vrpc == {
+        "agent": scripted.name,
+        "context": "Thing",
+        "function": "work",
+        "message": "stuck",
+    }
+    assert failure.value.cause == {"code": 7}
+    # an error of the program that was called, for whoever catches those
+    assert isinstance(failure.value, RuntimeError)
+
+
+async def test_the_error_of_an_agent_that_sends_plain_text_reads_the_same(
+    start_client, scripted
+):
+    # MSG-7
+    client = await start_client(knows=scripted)
+    calling = call(client, scripted)
+    scripted.answer(await scripted.request(), e="stuck")
+    with pytest.raises(vrpc.RemoteError) as failure:
+        await calling
+    assert failure.value.vrpc["message"] == "stuck"
+    assert failure.value.cause is None
+
+
+async def test_a_call_to_an_agent_nobody_knows_says_so(start_client, scripted):
+    client = await start_client(knows=scripted, timeout=1)
+    with pytest.raises(TimeoutError) as failure:
+        await client.call_static("Thing", "work", agent="nobody")
+    assert str(failure.value) == (
+        'Connection to class "Thing" on agent "nobody" and domain "test" timed out'
+        f' (> 1 s): no agent "nobody" is known in domain "test" (online: {scripted.name})'
+    )
+
+
+async def test_a_call_of_a_function_the_class_does_not_list_says_so(
+    start_client, start_scripted
+):
+    scripted = start_scripted(
+        functions=("work", "rest"), statics=("count", "reset"), instances=["gone"]
+    )
+    client = await start_client(knows=scripted, timeout=1)
+    await eventually(
+        lambda: client.get_available_classes(scripted.name) == ["Thing"], "the class"
+    )
+    with pytest.raises(TimeoutError) as failure:
+        await client.call_static("Thing", "missing", agent=scripted.name)
+    assert str(failure.value) == (
+        f'Function call "Thing::missing()" on agent "{scripted.name}" timed out'
+        f' (> 1 s): class "Thing" of agent "{scripted.name}" lists no static'
+        ' function "missing" (it lists: count, reset)'
+    )
+    with pytest.raises(TimeoutError) as failure:
+        await client.call_static("Thing", "rest", agent=scripted.name)
+    assert str(failure.value).endswith(
+        '"rest" is a member function of class "Thing" - call it on an instance'
+    )
+    gone = await client.get_instance("gone")
+    scripted.announce([])
+    await eventually(
+        lambda: client.get_available_instances("Thing", scripted.name) == [], "it"
+    )
+    with pytest.raises(TimeoutError) as failure:
+        await gone.work()
+    assert str(failure.value).endswith(
+        f'agent "{scripted.name}" lists no instance "gone" - it was deleted, or'
+        " never existed"
+    )
+
+
+async def test_a_call_that_just_got_no_answer_gives_no_reason(start_client, scripted):
+    client = await start_client(knows=scripted, timeout=1)
+    with pytest.raises(TimeoutError) as failure:
+        await client.call_static("Thing", "work", agent=scripted.name)
+    assert str(failure.value) == (
+        f'Function call "Thing::work()" on agent "{scripted.name}" timed out (> 1 s)'
+    )
+
+
+async def test_creating_waits_for_a_class_that_is_not_there_yet(
+    start_client, start_agent, connection
+):
+    # as vrpc-js does: an agent that is still starting is waited for
+    client = await start_client(timeout=20)
+    name = unique("late")
+    creating = asyncio.ensure_future(client.create("Calc", args=[3], agent=name))
+    await asyncio.sleep(0.5)
+    assert not creating.done()
+    start_agent(name=name)
+    calc = await creating
+    assert await calc.value() == 3
+
+
+async def test_creating_fails_when_the_class_does_not_come(start_client, agent):
+    client = await start_client(knows=agent, timeout=1)
+    with pytest.raises(TimeoutError) as failure:
+        await client.create("Nothing", agent=agent.name)
+    assert str(failure.value).startswith(
+        f'Connection to class "Nothing" on agent "{agent.name}" and domain "test"'
+        f' timed out (> 1 s): agent "{agent.name}" is online and offers no class'
+        ' "Nothing" (it offers: '
+    )
+    with pytest.raises(TimeoutError) as failure:
+        await client.create("Calc", agent="nobody")
+    assert 'no agent "nobody" is known in domain "test"' in str(failure.value)
+
+
+async def test_many_names_are_listed_in_part(start_client, agent):
+    from vrpc.client import _listed
+
+    assert _listed([]) == "none"
+    assert _listed(["a", "b"]) == "a, b"
+    assert _listed("abcdefghij") == "a, b, c, d, e, f, g, h, ... (10)"

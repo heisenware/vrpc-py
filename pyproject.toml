@@ -49,6 +49,10 @@ test = [
     "jsonschema>=4.0"
 ]
 
+# Serves what a file registers: vrpc-agent-py -d <domain> -a <agent> -f adapter.py
+[project.scripts]
+vrpc-agent-py = "vrpc.__main__:main"
+
 [project.urls]
 Homepage = "https://vrpc.io"
 Repository = "https://github.com/heisenware/vrpc-py"

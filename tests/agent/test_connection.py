@@ -135,8 +135,12 @@ def test_a_subscription_the_broker_refuses_is_told_and_tried_again(
     refused = f"{agent.topic}/Calc/__static__/version"
     # it serves what it can meanwhile (AG-1: the broker answered)
     until(lambda: broker.on(f"{agent.topic}/__agentInfo__"), "the agent to serve")
-    until(lambda: "The broker refused to subscribe" in agent.log, "it to say so")
-    assert refused in agent.log
+    said = (
+        "Could not subscribe all 1 topic(s) but got error qos=128 on following 1"
+        f" topic(s): {refused}"
+    )
+    until(lambda: said in agent.log, "it to say so")
+    assert f"Retrying 1 refused subscription(s) in 1 s: {refused}" in agent.log
 
     def tries():
         return [p for p in broker.all("subscribe") if refused in p["topics"]]

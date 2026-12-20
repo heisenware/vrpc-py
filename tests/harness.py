@@ -185,24 +185,49 @@ class Process:
 class Broker:
     """A mosquitto, the installed one or else one in Docker"""
 
-    def __init__(self, users=None):
+    def __init__(self, users=None, tls=False, ws=False):
         """
         :param users: passwords by name; without, anybody may in
+        :param tls: listens with TLS as well, at tls_url, with a certificate
+            it signed itself for the name localhost: the file `certificate`
+        :param ws: listens for MQTT over websockets as well, at ws_url
         """
         self.port = free_port()
         self.url = f"mqtt://127.0.0.1:{self.port}"
+        self.ws_port = free_port() if ws else None
+        self.ws_url = f"ws://127.0.0.1:{self.ws_port}" if ws else None
+        self.tls_port = free_port() if tls else None
+        self.tls_url = f"mqtts://localhost:{self.tls_port}" if tls else None
+        # the same listener by a name its certificate is not made out for
+        self.tls_url_by_address = f"mqtts://127.0.0.1:{self.tls_port}" if tls else None
         self._dir = Path(tempfile.mkdtemp(prefix="vrpc-broker-"))
+        self.certificate = str(self._dir / "cert.pem") if tls else None
         self._local = shutil.which("mosquitto")
         if not self._local and not shutil.which("docker"):
             raise RuntimeError("These tests need a broker: mosquitto or Docker")
         self._process = None
+        if tls:
+            self._certify()
         self._configure(users)
 
     @classmethod
-    def start_new(cls, users=None):
-        broker = cls(users)
+    def start_new(cls, users=None, tls=False, ws=False):
+        broker = cls(users, tls, ws)
         broker.start()
         return broker
+
+    def _certify(self):
+        if not shutil.which("openssl"):
+            raise RuntimeError("These tests need openssl, for a certificate")
+        made = subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2"]
+            + ["-keyout", str(self._dir / "key.pem"), "-out", self.certificate]
+            + ["-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost"],
+            capture_output=True,
+            text=True,
+        )
+        if made.returncode != 0:
+            raise RuntimeError(f"openssl made no certificate:\n{made.stderr}")
 
     def _configure(self, users):
         def in_broker(file):
@@ -223,6 +248,17 @@ class Broker:
             lines += ["allow_anonymous false", f"password_file {in_broker('users')}"]
         else:
             lines.append("allow_anonymous true")
+        if self.tls_port:
+            lines += [
+                f"listener {self.tls_port} 127.0.0.1" if self._local else "listener 8883",
+                f"certfile {in_broker('cert.pem')}",
+                f"keyfile {in_broker('key.pem')}",
+            ]
+        if self.ws_port:
+            lines += [
+                f"listener {self.ws_port} 127.0.0.1" if self._local else "listener 9001",
+                "protocol websockets",
+            ]
         if self._local and os.getuid() == 0:
             # it would give up root, and with it the files of this run
             lines.append("user root")
@@ -237,7 +273,12 @@ class Broker:
             command = ["docker", "run", "--rm", "--name", self._name]
             command += ["--label", LABEL, "-u", f"{os.getuid()}:{os.getgid()}"]
             command += ["-v", f"{self._dir}:/mosquitto/config:ro"]
-            command += ["-p", f"127.0.0.1:{self.port}:1883", BROKER_IMAGE]
+            command += ["-p", f"127.0.0.1:{self.port}:1883"]
+            if self.tls_port:
+                command += ["-p", f"127.0.0.1:{self.tls_port}:8883"]
+            if self.ws_port:
+                command += ["-p", f"127.0.0.1:{self.ws_port}:9001"]
+            command.append(BROKER_IMAGE)
         self._process = Process(command)
         try:
             until(
@@ -390,8 +431,10 @@ class FakeBroker:
         self.is_patient = is_patient
         self.is_mute = is_mute
         self.code = code
-        # Which subscriptions are refused
+        # Which subscriptions are refused, and which are granted at QoS 0
+        # whatever was asked for
         self.refuses = lambda topic: False
+        self.reduces = lambda topic: False
         # When the peer connected, oldest first
         self.connections = []
         self._received = []
@@ -499,7 +542,7 @@ class FakeBroker:
                 continue
             packet["granted"] = True
             codes = bytes(
-                0x80 if self.refuses(topic) else qos
+                0x80 if self.refuses(topic) else 0 if self.reduces(topic) else qos
                 for topic, qos in zip(packet["topics"], packet["qos"])
             )
             self._send(_packet(SUBACK, 0, struct.pack("!H", packet["mid"]) + codes))

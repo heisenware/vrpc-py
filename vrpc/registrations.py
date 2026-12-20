@@ -462,13 +462,15 @@ class Registrations:
             for entry in self._contexts.get(context, {}).values()
         ]
 
-    def end(self, context, function, args=None, by=None):
+    def end(self, context, function, args=(), by=None):
         """
         Ends one registration for all its subscriptions, and returns whether
         there was such a registration (EV-20)
+
+        :param args: the arguments it was made with; a single value that is
+            no list stands for a list of it
         """
-        args = [] if args is None else args
-        wanted = canonical(args if isinstance(args, list) else [args])
+        wanted = canonical(list(args) if isinstance(args, (list, tuple)) else [args])
         for entry in list(self._contexts.get(context, {}).values()):
             if entry.function == function and canonical(entry.args) == wanted:
                 self._ended(entry, {"reason": "ended", "by": by})

@@ -64,9 +64,15 @@ async def test_a_static_function_is_called_on_the_class(client):
 
 
 async def test_a_static_function_needs_an_agent(start_client, agent):
-    client = await start_client(knows=agent)
-    with pytest.raises(ValueError):
+    # as vrpc-js does: it waits for the class of nobody, and says so
+    client = await start_client(knows=agent, timeout=1)
+    with pytest.raises(TimeoutError) as failure:
         await client.call_static("Calc", "version")
+    assert str(failure.value) == (
+        'Connection to class "Calc" on agent "*" and domain "test" timed out'
+        ' (> 1 s): no agent was named - pass "agent" with the call, or a default'
+        " agent to the client"
+    )
     assert await client.call_static("Calc", "version", agent=agent.name) == "1.0"
 
 

@@ -6,6 +6,7 @@ import platform
 import pytest
 
 from tests.harness import PROTOCOL, eventually, in_thread, unique
+from vrpc import VrpcClient
 
 
 async def test_a_client_hears_of_the_agents_of_its_domain(start_client, agent):
@@ -25,8 +26,9 @@ async def test_the_agent_event_carries_the_agent_info(start_client, start_agent)
         "status": "online",
         "hostname": platform.node(),
         "version": "1.2",
-        "v": PROTOCOL,
     }
+    # the protocol it speaks is among what the client knows of it
+    assert client.get_system_information()[agent.name]["v"] == PROTOCOL
 
 
 async def test_an_agent_that_went_offline_is_no_longer_available(
@@ -55,10 +57,12 @@ async def test_a_client_of_one_agent_hears_of_that_agent_alone(
     assert client.get_available_agents() == [mine.name]
 
 
-async def test_the_class_event_carries_the_class_info(start_client, agent):
-    client = await start_client()
+async def test_the_class_event_carries_the_class_info(broker, agent):
+    # what the broker retains has arrived when connect() returns
+    client = VrpcClient(domain="test", broker=broker.url)
     heard = []
     client.on("class", heard.append)
+    await client.connect()
 
     def of_calc():
         return [
@@ -73,6 +77,29 @@ async def test_the_class_event_carries_the_class_info(start_client, agent):
     assert "add" in info["memberFunctions"]
     assert "version" in info["staticFunctions"]
     assert isinstance(info["instances"], list)
+    assert info["meta"] == {}
+    assert sorted(info) == [
+        "agent",
+        "className",
+        "domain",
+        "instances",
+        "memberFunctions",
+        "meta",
+        "staticFunctions",
+    ]
+    await client.end()
+
+
+async def test_what_the_broker_retains_is_known_once_a_client_is_connected(
+    broker, agent
+):
+    # as with vrpc-js and Mosquitto: no waiting for the agents that are there
+    client = VrpcClient(domain="test", broker=broker.url)
+    await client.connect()
+    assert agent.name in client.get_available_agents()
+    assert "Calc" in client.get_available_classes(agent.name)
+    assert await client.call_static("Calc", "version", agent=agent.name) == "1.0"
+    await client.end()
 
 
 async def test_the_system_information_tells_what_every_agent_offers(
@@ -139,16 +166,19 @@ async def test_an_isolated_instance_is_not_told(start_client, agent, connection)
     assert hidden not in told
 
 
-async def test_an_agent_that_unregistered_is_forgotten(start_client, start_agent, connection):
-    # AG-5: it cleared what the broker retained of it
+async def test_an_agent_that_unregistered_is_known_to_who_heard_of_it(
+    start_client, start_agent, connection
+):
+    # AG-5: it cleared what the broker retained of it. As vrpc-js does: who
+    # heard of it knows it as offline, who connects later never learns of it
     agent = start_agent()
     client = await start_client(knows=agent)
     await in_thread(connection.call, agent, "Program/end", [True])
-    await eventually(
-        lambda: agent.name not in client.get_available_agents(must_be_online=False),
-        "it to be forgotten",
-        3,
-    )
+    await eventually(lambda: agent.name not in client.get_available_agents(), "it", 3)
+    await asyncio.sleep(0.3)
+    assert agent.name in client.get_available_agents(must_be_online=False)
+    later = await start_client()
+    assert agent.name not in later.get_available_agents(must_be_online=False)
 
 
 @pytest.mark.parametrize("payload", ["no json", "5", "[1]", '"text"', "null"], ids=repr)
@@ -181,7 +211,7 @@ async def test_what_an_agent_offers_can_be_asked_for(start_client, agent, connec
 
 async def test_what_an_agent_offers_needs_an_agent_to_be_named(start_client, agent):
     client = await start_client(knows=agent)
-    with pytest.raises(ValueError, match="explicit agent"):
+    with pytest.raises(ValueError, match="Agent must be specified"):
         client.get_available_classes()
     await eventually(
         lambda: "Calc" in client.get_available_classes(agent=agent.name), "the class"
@@ -210,8 +240,9 @@ async def test_functions_listed_with_their_signatures_are_named_once(
     await eventually(
         lambda: client.get_available_classes(scripted.name) == ["Thing"], "the class"
     )
+    # as vrpc-js does: once per overload the agent lists
     functions = client.get_available_member_functions("Thing", scripted.name)
-    assert functions == ["read", "move", "stop"]
+    assert functions == ["read", "read", "move", "stop"]
 
 
 async def test_an_agent_that_is_offline_is_unregistered(start_client, start_agent, connect):
@@ -239,12 +270,12 @@ async def test_a_client_that_only_observes_calls_what_changes_nothing(
 ):
     # section 16.3, META-2
     name = await in_thread(connection.create, agent, "Gauge", 7)
-    client = await start_client(knows=agent, agent=agent.name, nosideeffects=True)
+    client = await start_client(knows=agent, agent=agent.name, observes=True)
     await eventually(lambda: "Slow" in client.get_available_classes(), "the classes")
     gauge = await client.get_instance(name)
     assert await gauge.read() == 7
     assert await client.call_static("Gauge", "unit") == "bar"
-    refusal = "A client that only observes does not call"
+    refusal = "is not declared free of side effects: this client only observes"
     with pytest.raises(PermissionError, match=refusal):
         await gauge.reset()
     with pytest.raises(PermissionError, match=refusal):

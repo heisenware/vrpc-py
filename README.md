@@ -159,6 +159,10 @@ Anything that can be closed is a registration as well: an object with
 back itself. Without a registration the agent looks for the twin of an
 `on_<name>` function, `off_<name>`, and calls it with the same arguments.
 
+Clients take a function for an event function when it is declared to return
+a `Registration`, when its name begins with `on_`, `notify`, `monitor` or
+`signal`, and when it is the `on` of an event emitter.
+
 A registration can do more: `ended` is something to await whose result ends
 the registration for everybody, with a reason, and `value` is what
 subscribing answers instead of `True`.
@@ -210,10 +214,44 @@ VrpcAdapter.register(Vendor, exclude=["reset", "@delete"])
 ```
 
 What a class does not offer cannot be reached, whatever the object behind it
-has. Functions whose name begins with an underscore are never offered.
+has. Functions whose name begins with an underscore are not offered, nor is
+one whose docstring has a `:private:` field.
 
 `schema` takes a JSON Schema that the first argument of the constructor is
 validated against, and whose defaults it gets (`pip install vrpc[schema]`).
+
+### What the docstrings tell
+
+Clients that ask for it get the documentation of a class: description,
+parameters (with types and defaults from the signature) and what is
+returned, from docstrings in reST, Google or NumPy style. Three fields say
+more:
+
+```python
+def read(self, handler: Callable[[float], None], unit="bar"):
+    """
+    Reads the pressure
+
+    :param handler: is called with the reading
+    :param unit: what to read it in
+    :nosideeffects:
+    :deprecated: use on_reading() instead
+    """
+```
+
+`:private:` keeps a function to the program.
+
+### Registering by path, and what a program made itself
+
+```python
+VrpcAdapter.register("drivers/Pump")  # the class Pump of drivers/Pump.py
+VrpcAdapter.add_plugin_path("plugins")  # every file there registers itself
+VrpcAdapter.register_instance(pump, "Pump", "main-pump")  # an object you made
+```
+
+A path is meant from where the file is that names it. No request makes or
+deletes instances of a class that is known only through
+`register_instance()`.
 
 ## The Agent
 
@@ -221,32 +259,56 @@ validated against, and whose defaults it gets (`pip install vrpc[schema]`).
 agent = VrpcAgent(
     domain="my_domain",
     agent="python_backend",
-    broker="mqtts://broker.hivemq.com:8883",
+    broker="mqtts://broker.hivemq.com:8883",  # mqtt, mqtts, ws or wss
     username=None,  # with a password, or
     token=None,  # a token to log in with
     version="",  # of your program, as clients see it
     best_effort=True,  # MQTT QoS 0; False for QoS 1
+    verify_broker=False,  # True: the broker needs a trusted certificate
+    ca_file=None,  # trust the certificates of this file (PEM) instead
 )
 await agent.serve()
 ```
 
 `serve()` returns when `end()` is called. A broker that is not there, or goes
-away, is tried again and again; instances and subscriptions stay meanwhile.
-An agent that ends says that it is offline, and so does one whose program is
+away, is tried again and again; instances and subscriptions stay meanwhile,
+and what the agent has to send follows once the broker is back. An agent
+that ends says that it is offline, and so does one whose program is
 interrupted.
+
+With `mqtts` and `wss` the connection is encrypted, but nobody checks who it
+goes to unless `verify_broker` or `ca_file` say so - as in vrpc-js and
+vrpc-hpp.
 
 | Event | Meaning |
 | --- | --- |
 | `connect` | the agent serves |
-| `offline`, `reconnect` | the broker is away; the agent tries it again |
-| `error` (exception) | the broker refused the login, or subscriptions |
-| `clientGone` (connection id) | a client left that held something here |
+| `offline` | the broker is away; once for an outage |
+| `close`, `reconnect` | a connection ended or could not be made; the agent tries again |
+| `error` (exception) | what kept the agent from its broker; subscriptions the broker refused |
+| `clientGone` (connection id, info) | a client left that held something here; `info["clientId"]` names whose connection it was |
 | `end` | the agent was ended |
 
-`VrpcAgent.from_commandline()` reads the same options from the command line
-(`--help` lists them). Classes and instances your program registers, makes
-or deletes while the agent serves are offered and announced at once:
-`VrpcAdapter.register()`, `register_instance()`, `create()`, `delete()`.
+What happens is logged under the name `vrpc` with Python's `logging`.
+
+Classes and instances your program registers, makes or deletes while the
+agent serves are offered and announced at once: `VrpcAdapter.register()`,
+`register_instance()`, `create()`, `delete()`. Work that makes many instances
+step by step announces them once:
+
+```python
+with agent.batch():
+    async for record in records:
+        agent.create("Sensor", record.name, record.args)
+```
+
+`VrpcAgent.from_commandline()` reads the options from the command line, which
+are those of vrpc-js (`--help` lists them). And without a program of your
+own, `vrpc-agent-py` serves what a file registers:
+
+```bash
+vrpc-agent-py -d my_domain -a python_backend -f adapter.py
+```
 
 ## The Client
 
@@ -271,16 +333,27 @@ lines = await client.call_all("Sensor", "read", agent="edge-*", instances="line-
 standing for any run of characters; `agent` may be a pattern or a list as
 well, and every entry names its agent then.
 
+A proxy has the functions its class lists, each to be awaited. A call that
+its agent answers with an error raises a `vrpc.RemoteError`, whose `vrpc`
+holds the agent's own words; one that gets no answer raises a `TimeoutError`
+that says what the client waited for, and a `ConnectionError` when the answer
+can no longer arrive.
+
 A function passed to an event function is a subscription. It stays until it
 is withdrawn, survives the loss of the connection, and is declared again when
 its agent comes back:
 
 ```python
 await sensor.on_reading(show)  # subscribes
-await sensor.off_reading(show)  # withdraws, as does:
-await client.unsubscribe(show)
+await client.unsubscribe(show)  # withdraws all that show subscribed, as does:
+await sensor.vrpc_off("on_reading")  # all of that function on this instance
 client.get_subscriptions()  # what is subscribed, and whether it is lost
 ```
+
+The remover of a class, where it has one (`off_reading`, an emitter's
+`remove_listener`), withdraws as well. Instead of a function, an
+`{"emitter": my_emitter, "event": "reading"}` contract has the events
+emitted on an event emitter of yours. A handler may be a coroutine function.
 
 | Event | Meaning |
 | --- | --- |
@@ -290,12 +363,19 @@ client.get_subscriptions()  # what is subscribed, and whether it is lost
 | `lost` (id, reason, info) | a subscription is lost with its agent or its instance |
 | `healed` (id, info) | a lost subscription is back |
 | `undelivered` (id, error, info) | an event or a callback could not be sent |
-| `connect`, `offline`, `reconnect`, `error`, `end` | the connection |
+| `connect`, `offline`, `close`, `reconnect`, `error`, `end` | the connection |
+
+`connect()` returns once requests can be sent; what the broker retains of the
+agents that are there has arrived by then. A broker that is not there is
+tried until `timeout` (12 seconds), then `connect()` raises a `TimeoutError`;
+with `connect(keep_trying=True)` the client goes on trying after that.
+`end()` ends the client: its subscriptions are over, and the listeners of
+its events removed.
 
 `get_available_agents()`, `get_available_classes()`,
 `get_available_instances()`, `get_available_member_functions()` and
 `get_available_static_functions()` tell what the client has heard of.
-A client created with `nosideeffects=True` only observes: it sends no request
+A client created with `observes=True` only observes: it sends no request
 for a function that is not declared free of side effects.
 
 ## The Protocol
@@ -305,6 +385,12 @@ This library speaks version 4 of the VRPC protocol, which
 implementation, specifies in
 [docs/spec/protocol.md](https://github.com/heisenware/vrpc-js/blob/master/docs/spec/protocol.md).
 Agents and clients of version 3 are served as before.
+
+Where Python allows, this library behaves as vrpc-js does: the same options,
+events, ids, error texts and command line, under the names Python gives them
+(`call_static` for `callStatic`, seconds for milliseconds, `with` for
+`using`). An agent of either language takes over from one of the other under
+the same name.
 
 ## The VRPC Ecosystem
 
