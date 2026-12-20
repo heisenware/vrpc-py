@@ -13,13 +13,19 @@ from docstring_parser import parse
 from nanoid import generate as nanoid
 from pyee.asyncio import AsyncIOEventEmitter
 
-from . import registrations
+from . import _pattern, registrations
 from .registrations import Registrations
 
 logger = logging.getLogger(__name__)
 
 # What every class offers besides its own static functions (protocol, 5.2)
-_RESERVED = ["__createIsolated__", "__createShared__", "__callAll__", "__delete__"]
+_RESERVED = [
+    "__createIsolated__",
+    "__createShared__",
+    "__callAll__",
+    "__callMatching__",
+    "__delete__",
+]
 
 # The functions of an event emitter that take listeners back, as Node.js names
 # them and as pyee does
@@ -431,6 +437,7 @@ class VrpcAdapter:
             "__createShared__": partial(cls._handle_create, is_isolated=False),
             "__delete__": cls._handle_delete,
             "__callAll__": cls._handle_call_all,
+            "__callMatching__": cls._handle_call_matching,
             "__unsubscribe__": cls._handle_unsubscribe,
             "__registrations__": cls._handle_registrations,
             "__end__": cls._handle_end,
@@ -600,7 +607,24 @@ class VrpcAdapter:
         return bool(entry) and entry["Klass"] is target
 
     @classmethod
-    def _handle_call_all(cls, json_obj):
+    def _handle_call_matching(cls, json_obj):
+        """
+        Calls a function on the shared instances of a class a selection
+        names: a name pattern, or a list of them (protocol, ALL-4, ALL-5)
+        """
+        selection = json_obj["a"][0] if json_obj["a"] else None
+        if not _pattern.is_selection(selection):
+            raise ValueError(
+                f"Invalid selection: {json.dumps(selection, default=str)}"
+                " (a pattern or a list of them)"
+            )
+        # all else is a call of all instances without the selection
+        request = {**json_obj, "a": json_obj["a"][1:]}
+        cls._handle_call_all(request, partial(_pattern.selects, selection))
+        json_obj["r"] = request["r"]
+
+    @classmethod
+    def _handle_call_all(cls, json_obj, is_selected=lambda name: True):
         """
         Calls a function on every shared instance of a class. The answer has
         one entry per instance: its name with its result, or with its error
@@ -631,6 +655,8 @@ class VrpcAdapter:
         calls = []
         for instance_id, data in list(cls._instances.items()):
             if data["class_name"] != class_name or data["is_isolated"]:
+                continue
+            if not is_selected(instance_id):
                 continue
             try:
                 if is_subscription:

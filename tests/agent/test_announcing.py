@@ -5,7 +5,13 @@ import time
 
 from tests.harness import PROTOCOL, until
 
-RESERVED = {"__createIsolated__", "__createShared__", "__callAll__", "__delete__"}
+RESERVED = {
+    "__createIsolated__",
+    "__createShared__",
+    "__callAll__",
+    "__callMatching__",
+    "__delete__",
+}
 CLASSES = [
     "Calc",
     "Picky",

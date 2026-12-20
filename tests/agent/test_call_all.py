@@ -1,4 +1,7 @@
-"""Calling every shared instance of a class with one request (protocol, section 11)"""
+"""
+Calling every shared instance of a class with one request, or those a
+selection names (protocol, section 11)
+"""
 
 import pytest
 
@@ -144,3 +147,138 @@ def test_an_event_carries_the_name_of_its_instance_first(agent, connection):
     connection.call(agent, f"Signal/{names[1]}/trigger", ["changed", 7])
     connection.settle(agent)
     assert connection.events("all") == [[names[1], 7]]
+
+
+# --- the instances a selection names ---
+
+NAMES = ["line-1", "line-3", "line-31", "press-1", "Line-1"]
+
+
+@pytest.fixture(scope="module")
+def plant(broker):
+    """An agent with instances to select from: calculators that hold their number"""
+    from tests.harness import Agent, Connection
+
+    agent = Agent(broker)
+    maker = Connection(broker)
+    maker.ready(agent)
+    for number, name in enumerate(NAMES):
+        maker.create(agent, "Calc", number, name=name)
+    maker.create(agent, "Calc", 99, name="line-hidden", is_isolated=True)
+    yield agent
+    maker.end()
+    agent.end()
+
+
+def selected(connection, agent, selection, function="value", *args):
+    results = connection.call(agent, "Calc/__callMatching__", [selection, function, *args])
+    return sorted(entry["id"] for entry in results)
+
+
+def test_every_class_lists_the_function_that_calls_selected_instances(
+    agent, connection
+):
+    # ALL-6
+    for class_name in ("Calc", "Signal", "Sensor"):
+        info = connection.class_info(agent, class_name)
+        assert "__callMatching__" in info["staticFunctions"]
+
+
+@pytest.mark.parametrize(
+    "selection, names",
+    [
+        ("line-*", ["line-1", "line-3", "line-31"]),
+        ("line-3*", ["line-3", "line-31"]),
+        ("*-1", ["Line-1", "line-1", "press-1"]),
+        ("*", sorted(NAMES)),
+        ("**", sorted(NAMES)),
+        ("l*-*1", ["line-1", "line-31"]),
+        ("line-3", ["line-3"]),
+        ("*ine-1", ["Line-1", "line-1"]),
+        ("LINE-*", []),
+        ("line", []),
+        ("line-.", []),
+        ("line-?", []),
+        ("[lL]ine-1", []),
+        (["press-1", "line-3*"], ["line-3", "line-31", "press-1"]),
+        (["line-1", "line-1", "nobody"], ["line-1"]),
+    ],
+    ids=repr,
+)
+def test_a_selection_selects_the_names_one_of_its_patterns_matches(
+    plant, connection, selection, names
+):
+    # ALL-4, ALL-5: * stands for a run of characters, nothing else is special
+    assert selected(connection, plant, selection) == names
+
+
+def test_the_selected_instances_are_called_and_no_other(plant, connection):
+    results = connection.call(plant, "Calc/__callMatching__", ["line-3*", "add", 100])
+    assert sorted((entry["id"], entry["val"]) for entry in results) == [
+        ("line-3", 101),
+        ("line-31", 102),
+    ]
+    connection.call(plant, "Calc/__callMatching__", ["line-3*", "add", -100])
+    assert connection.call(plant, "Calc/line-1/value") == 0
+
+
+def test_call_matching_is_answered_as_a_promise(plant, connection):
+    first = connection.request(plant, "Calc/__callMatching__", ["press-*", "value"])
+    assert first["r"].startswith("__p____callMatching__-")
+    assert connection.answer(first["r"], "the second answer")["r"] == [
+        {"id": "press-1", "val": 3}
+    ]
+
+
+def test_isolated_instances_are_never_selected(plant, connection):
+    assert "line-hidden" not in selected(connection, plant, "line-*")
+    assert selected(connection, plant, "line-hidden") == []
+
+
+@pytest.mark.parametrize(
+    "selection", ["", [], ["line-1", ""], ["line-1", 5], 5, None, {"a": 1}, True], ids=repr
+)
+def test_what_is_no_selection_is_an_error(plant, connection, selection):
+    # ALL-4
+    import json
+
+    with pytest.raises(RemoteError) as failure:
+        connection.call(plant, "Calc/__callMatching__", [selection, "value"])
+    assert str(failure.value) == (
+        f"Invalid selection: {json.dumps(selection)} (a pattern or a list of them)"
+    )
+
+
+@pytest.mark.parametrize("function", ["doesNotExist", "_hidden", "version", None])
+def test_a_function_the_class_does_not_list_fails_the_selected_call_as_well(
+    plant, connection, function
+):
+    with pytest.raises(RemoteError, match=f"Could not find function: {function}"):
+        connection.call(plant, "Calc/__callMatching__", ["*", function])
+
+
+def test_a_callback_of_a_selected_call_carries_its_instance_first(start_agent, connection):
+    # ALL-3
+    agent = start_agent()
+    for name in ("a-1", "a-2", "b-1"):
+        connection.create(agent, "Caller", name=name)
+    connection.call(agent, "Caller/__callMatching__", ["a-*", "call", "__f__mine", 7])
+    connection.settle(agent)
+    assert sorted(connection.callbacks("__f__mine")) == [["a-1", 7], ["a-2", 7]]
+
+
+def test_selected_instances_are_subscribed_at_once(start_agent, connection):
+    agent = start_agent()
+    for number, name in enumerate(("a-1", "a-2", "b-1")):
+        connection.create(agent, "Sensor", number, name=name)
+    subscription = connection.subscription()
+    connection.call(agent, "Sensor/__callMatching__", ["a-*", "on_reading", subscription])
+    for name in ("a-1", "a-2", "b-1"):
+        connection.call(agent, f"Sensor/{name}/read", [9])
+    connection.settle(agent)
+    assert sorted(connection.events()) == [
+        ["a-1", 0],
+        ["a-1", 9],
+        ["a-2", 1],
+        ["a-2", 9],
+    ]
