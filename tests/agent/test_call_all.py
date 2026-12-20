@@ -1,5 +1,7 @@
 """Calling every shared instance of a class with one request (protocol, section 11)"""
 
+import pytest
+
 from tests.harness import RemoteError
 
 
@@ -19,6 +21,52 @@ def test_every_shared_instance_is_called(agent, connection):
     results = of(connection.call(agent, "Calc/__callAll__", ["value"]), names)
     assert [results[name]["val"] for name in names] == [1, 2, 3]
     assert [error(results[name]) for name in names] == [None, None, None]
+
+
+def test_call_all_is_answered_as_a_promise(agent, connection):
+    # ALL-2
+    name = connection.create(agent, "Calc", 4)
+    first = connection.request(agent, "Calc/__callAll__", ["value"])
+    assert first["r"].startswith("__p____callAll__-")
+    results = connection.answer(first["r"], "the second answer")["r"]
+    assert {"id": name, "val": 4} in results
+
+
+def test_an_entry_is_the_instance_with_its_result_or_with_its_error(agent, connection):
+    # ALL-2, MSG-7
+    small = connection.create(agent, "Picky", 1)
+    big = connection.create(agent, "Picky", 100)
+    results = connection.call(agent, "Picky/__callAll__", ["fits", 10])
+    assert {"id": small, "val": True} in results
+    assert {"id": big, "err": {"message": "does not fit"}} in results
+
+
+@pytest.mark.parametrize("function", ["doesNotExist", "_hidden", "version", None, 5])
+def test_a_function_the_class_does_not_list_fails_the_whole_request(
+    agent, connection, function
+):
+    # ALL-1, CALL-1
+    connection.create(agent, "Calc")
+    with pytest.raises(RemoteError, match=f"Could not find function: {function}"):
+        connection.call(agent, "Calc/__callAll__", [function])
+
+
+def test_call_all_without_a_function_is_an_error(agent, connection):
+    with pytest.raises(RemoteError, match="Could not find function"):
+        connection.call(agent, "Calc/__callAll__", [])
+
+
+def test_listeners_are_removed_from_every_instance_at_once(agent, connection):
+    # EV-16
+    names = [connection.create(agent, "Signal") for _ in range(2)]
+    subscription = connection.subscription("all")
+    connection.call(agent, "Signal/__callAll__", ["on", "changed", subscription])
+    results = connection.call(agent, "Signal/__callAll__", ["off", "changed", subscription])
+    assert all({"id": name, "val": True} in results for name in names)
+    for name in names:
+        connection.call(agent, f"Signal/{name}/trigger", ["changed", 7])
+    connection.settle(agent)
+    assert connection.events("all") == []
 
 
 def test_the_arguments_go_to_every_instance(agent, connection):

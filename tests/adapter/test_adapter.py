@@ -299,4 +299,4 @@ def test_adapter_executes_call_all():
     result_map = {res["id"]: res["val"] for res in results}
     assert result_map["target1"] == 10
     assert result_map["target2"] == 20
-    assert all(res["err"] is None for res in results)
+    assert all("err" not in res for res in results)

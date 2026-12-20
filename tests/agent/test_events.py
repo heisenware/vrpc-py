@@ -6,7 +6,7 @@ is called with arrives on the topic that id names
 
 import pytest
 
-from tests.harness import until
+from tests.harness import PROTOCOL, until
 
 
 @pytest.fixture
@@ -37,8 +37,7 @@ def test_an_event_arrives_on_the_topic_its_subscription_names(
     connection.call(agent, f"{signal}/trigger", ["changed", 1, "two"])
     assert arrived(connection) == [[1, "two"]]
     message = connection.on(f"{connection.id}/s1")[0]["json"]
-    assert message["i"] == connection.subscription()
-    assert set(message) <= {"a", "i", "v"}
+    assert message == {"a": [1, "two"], "i": connection.subscription(), "v": PROTOCOL}
 
 
 def test_every_event_arrives_once_and_in_order(agent, connection, signal):
@@ -130,6 +129,30 @@ def test_remove_all_listeners_ends_the_events_of_the_sender(agent, connection, s
     connection.call(agent, f"{signal}/trigger", ["changed", 1])
     connection.settle(agent)
     assert connection.events() == []
+
+
+def test_remove_all_listeners_without_an_event_ends_all_events_of_the_sender(
+    agent, connection, other, signal
+):
+    # EV-15
+    connection.call(agent, f"{signal}/on", ["one", connection.subscription("a")])
+    connection.call(agent, f"{signal}/on", ["two", connection.subscription("b")])
+    other.call(agent, f"{signal}/on", ["one", other.subscription()])
+    assert connection.call(agent, f"{signal}/removeAllListeners") is True
+    connection.call(agent, f"{signal}/trigger", ["one", 1])
+    connection.call(agent, f"{signal}/trigger", ["two", 2])
+    connection.settle(agent)
+    assert connection.events("a") == connection.events("b") == []
+    assert other.events() == [[1]]
+
+
+def test_removing_what_is_no_listener_of_the_sender_is_answered_with_true(
+    agent, connection, emitter, signal
+):
+    # CALL-9: there is nothing of the sender's to remove, and nothing is called
+    assert connection.call(agent, f"{emitter}/remove_listener", ["changed", "x"]) is True
+    assert connection.call(agent, f"{signal}/off", ["changed", None]) is True
+    assert connection.call(agent, f"{signal}/off", ["changed"]) is True
 
 
 def test_remove_all_listeners_leaves_those_of_others(agent, connection, other, emitter):

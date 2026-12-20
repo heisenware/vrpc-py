@@ -23,6 +23,16 @@ _ADDERS = {"on", "addListener", "add_listener"}
 _REMOVERS = {"off", "removeListener", "remove_listener"}
 _REMOVE_ALL = {"removeAllListeners", "remove_all_listeners"}
 
+# What an EventEmitter of pyee offers to others: its own listeners to each.
+# Its emit() would fake events to every subscriber (protocol, SEC-3).
+_EMITTER_FUNCTIONS = {
+    "on",
+    "add_listener",
+    "once",
+    "remove_listener",
+    "remove_all_listeners",
+}
+
 
 class _Listener:
     """
@@ -159,6 +169,7 @@ class VrpcAdapter:
             "instance": obj,
             "class_name": class_name,
             "is_isolated": False,
+            "functions": member_functions,
         }
 
     @classmethod
@@ -396,6 +407,8 @@ class VrpcAdapter:
                 "instance": cls._create(class_name, *args),
                 "class_name": class_name,
                 "is_isolated": is_isolated,
+                # an instance is judged by the code that made it (AG-13)
+                "functions": cls._function_registry[class_name]["member_functions"],
             }
             cls._emitter.emit(
                 "create",
@@ -429,12 +442,24 @@ class VrpcAdapter:
             arg for arg in args if isinstance(arg, str) and arg.startswith("__e__")
         ]
 
+        # Only what the class info lists is reached, whatever the object
+        # behind the context happens to have (protocol, CALL-1, SEC-3)
+        if context_name in cls._function_registry:
+            entry = cls._function_registry[context_name]
+            target = entry["Klass"]
+            listed = [f for f in entry["static_functions"] if f not in _RESERVED]
+        elif context_name in cls._instances:
+            target = cls._instances[context_name]["instance"]
+            listed = cls._instances[context_name]["functions"]
+        else:
+            raise ValueError(f"Could not find context: {context_name}")
+
         # Taking listeners back is the adapter's own business: the sender's
-        # are taken, those of others stay (protocol, CALL-8, EV-15, EV-16)
-        if func_name in _REMOVE_ALL and not subscriptions:
-            cls._remove_all_listeners(
-                args[0] if args else None, json_obj.get("s"), context_name
-            )
+        # are taken, those of others stay, and no function is called for it
+        # (protocol, CALL-8, CALL-9, EV-15, EV-16)
+        if func_name in _REMOVE_ALL:
+            event_name = args[0] if args and isinstance(args[0], str) else None
+            cls._remove_all_listeners(event_name, json_obj.get("s"), context_name)
             json_obj["r"] = True
             return
         if func_name in _REMOVERS and subscriptions:
@@ -442,14 +467,14 @@ class VrpcAdapter:
                 cls._withdraw(json_obj.get("s"), context_name, event_id)
             json_obj["r"] = True
             return
+        is_handler = any(
+            isinstance(arg, str) and arg.startswith(("__f__", "__e__")) for arg in args
+        )
+        if func_name in _REMOVERS and func_name in listed and not is_handler:
+            json_obj["r"] = True
+            return
 
-        if context_name in cls._function_registry:
-            target = cls._function_registry[context_name]["Klass"]
-        elif context_name in cls._instances:
-            target = cls._instances[context_name]["instance"]
-        else:
-            raise ValueError(f"Could not find context: {context_name}")
-        func = getattr(target, func_name, None)
+        func = getattr(target, func_name, None) if func_name in listed else None
         if not callable(func):
             raise AttributeError(f"Could not find function: {func_name}")
 
@@ -465,25 +490,42 @@ class VrpcAdapter:
 
     @classmethod
     def _handle_call_all(cls, json_obj):
+        """
+        Calls a function on every shared instance of a class. The answer has
+        one entry per instance: its name with its result, or with its error
+        (protocol, ALL-1 to ALL-3).
+        """
         class_name = json_obj["c"]
         func_name = json_obj["a"][0] if json_obj["a"] else None
         args = json_obj["a"][1:]
         subscriptions = [
             arg for arg in args if isinstance(arg, str) and arg.startswith("__e__")
         ]
+        entry = cls._function_registry.get(class_name)
+        if not entry:
+            raise ValueError(f"Could not find context: {class_name}")
+        is_remover = func_name in _REMOVERS and bool(subscriptions)
+        if not is_remover and func_name not in entry["member_functions"]:
+            raise AttributeError(f"Could not find function: {func_name}")
+
+        def failed(instance_id, e):
+            return {"id": instance_id, "err": {"message": str(e) or type(e).__name__}}
+
+        def done(instance_id, val):
+            # an instance that returned nothing has nothing next to its name
+            return {"id": instance_id} if val is None else {"id": instance_id, "val": val}
 
         calls = []
         for instance_id, data in list(cls._instances.items()):
             if data["class_name"] != class_name or data["is_isolated"]:
                 continue
             try:
-                if func_name in _REMOVERS and subscriptions:
+                if is_remover:
                     for event_id in subscriptions:
                         cls._withdraw(json_obj.get("s"), instance_id, event_id)
-                    calls.append({"id": instance_id, "val": True, "err": None})
+                    calls.append(done(instance_id, True))
                     continue
-                func = getattr(data["instance"], str(func_name), None)
-                if not callable(func):
+                if func_name not in data["functions"]:
                     raise AttributeError(f"Could not find function: {func_name}")
                 unwrapped = cls._unwrap_arguments(
                     json_obj,
@@ -491,33 +533,34 @@ class VrpcAdapter:
                     is_call_all=True,
                     instance_id=instance_id,
                 )
-                val = func(*unwrapped)
+                val = getattr(data["instance"], func_name)(*unwrapped)
                 listeners = [arg for arg in unwrapped if isinstance(arg, _Listener)]
                 if listeners and any(val is it for it in [data["instance"], *listeners]):
                     val = True
-                calls.append({"id": instance_id, "val": val, "err": None})
+                calls.append(done(instance_id, val))
             except Exception as e:
-                calls.append(
-                    {"id": instance_id, "val": None, "err": str(e) or type(e).__name__}
-                )
+                calls.append(failed(instance_id, e))
 
-        if any(cls._is_promise(call["val"]) for call in calls):
+        async def await_all():
+            results = []
+            for call in calls:
+                if cls._is_promise(call.get("val")):
+                    try:
+                        call = done(call["id"], await cls._awaitable(call["val"]))
+                    except (Exception, asyncio.CancelledError) as e:
+                        call = failed(call["id"], e)
+                results.append(call)
+            return results
 
-            async def await_all():
-                results = []
-                for call in calls:
-                    if cls._is_promise(call["val"]):
-                        try:
-                            call = {**call, "val": await cls._awaitable(call["val"])}
-                        except (Exception, asyncio.CancelledError) as e:
-                            message = str(e) or type(e).__name__
-                            call = {**call, "val": None, "err": message}
-                    results.append(call)
-                return results
-
-            cls._settle(json_obj, await_all())
-        else:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            # without an event loop there is nothing to wait for, and no way to
+            if any(cls._is_promise(call.get("val")) for call in calls):
+                cls._settle(json_obj, await_all())
             json_obj["r"] = calls
+            return
+        cls._settle(json_obj, await_all())
 
     @classmethod
     def _create(cls, class_name, *args):
@@ -630,6 +673,7 @@ class VrpcAdapter:
                         client_id=client_id,
                         is_call_all=is_call_all,
                         instance_id=context,
+                        version=json_obj.get("v"),
                     )
                 )
             elif isinstance(arg, str) and arg.startswith("__e__"):
@@ -648,10 +692,20 @@ class VrpcAdapter:
 
     @classmethod
     def _generate_callback(
-        cls, *inner_args, event_id, client_id, is_call_all=False, instance_id=None
+        cls,
+        *inner_args,
+        event_id,
+        client_id,
+        is_call_all=False,
+        instance_id=None,
+        version=None,
     ):
         a = [instance_id, *inner_args] if is_call_all else list(inner_args)
-        cls._send({"a": a, "s": client_id, "i": event_id})
+        message = {"a": a, "s": client_id, "i": event_id}
+        if isinstance(version, (int, float)) and not isinstance(version, bool):
+            # which protocol the caller speaks, for whoever sends the message
+            message["version"] = version
+        cls._send(message)
 
     @classmethod
     def _register_listener(
@@ -738,5 +792,15 @@ class VrpcAdapter:
             if isinstance(raw, (staticmethod, classmethod)):
                 static_functions.append(name)
             elif inspect.isfunction(raw):
+                if cls._is_of_emitter(klass, name) and name not in _EMITTER_FUNCTIONS:
+                    continue
                 member_functions.append(name)
         return member_functions, static_functions
+
+    @classmethod
+    def _is_of_emitter(cls, klass, name):
+        """Whether a function is that of pyee's EventEmitter, not the class's own"""
+        for base in klass.__mro__:
+            if name in base.__dict__:
+                return base.__module__.split(".")[0] == "pyee"
+        return False

@@ -2,7 +2,7 @@
 
 import pytest
 
-from tests.harness import until
+from tests.harness import PROTOCOL, until
 
 
 @pytest.fixture
@@ -28,7 +28,7 @@ def test_a_callback_message_carries_nothing_of_the_request(agent, connection, ca
     connection.call(agent, f"{caller}/call", ["__f__mine", 1])
     called(connection, "__f__mine")
     message = next(a for a in connection.answers() if a["i"] == "__f__mine")
-    assert set(message) <= {"a", "i", "v"}
+    assert message == {"a": [1], "i": "__f__mine", "v": PROTOCOL}
 
 
 def test_a_callback_without_arguments_has_an_empty_list(agent, connection, caller):
@@ -92,10 +92,30 @@ def test_a_callback_is_called_from_a_thread_of_the_program(agent, connection):
     assert called(connection, "__f__thread") == [[7]]
 
 
-def test_a_callback_json_cannot_encode_harms_nobody(agent, connection, caller):
-    # the call may fail for it, the agent may not
-    connection.request(agent, f"{caller}/call_with_a_set", ["__f__set"])
+def test_a_callback_json_cannot_encode_is_told_to_a_caller_of_protocol_4(
+    agent, connection, caller
+):
+    # CALL-10: an undeliverable notice in place of the callback
+    answer = connection.request(agent, f"{caller}/call_with_a_set", ["__f__set"], v=4)
+    assert answer.get("e") is None
+    notice = connection.answer("__f__set", "the notice")
+    assert notice == {
+        "i": "__f__set",
+        "e": {
+            "message": "The arguments of this callback cannot be encoded as JSON:"
+            " Object of type set is not JSON serializable"
+        },
+        "v": PROTOCOL,
+    }
+
+
+def test_a_callback_json_cannot_encode_is_not_told_to_an_older_caller(
+    agent, connection, caller
+):
+    # its client would call the callback without arguments
+    answer = connection.request(agent, f"{caller}/call_with_a_set", ["__f__set"], v=3)
+    assert answer.get("e") is None
     connection.settle(agent)
-    assert agent.is_running
+    assert not [a for a in connection.answers() if a["i"] == "__f__set"]
     connection.call(agent, f"{caller}/call", ["__f__fine", 1])
     assert called(connection, "__f__fine") == [[1]]

@@ -2,7 +2,7 @@
 
 import pytest
 
-from tests.harness import RemoteError, error_message
+from tests.harness import PROTOCOL, RemoteError, error_message
 
 
 @pytest.fixture
@@ -14,6 +14,83 @@ def test_a_call_is_answered_with_the_result(agent, connection, calc):
     answer = connection.request(agent, f"{calc}/add", [5])
     assert answer["r"] == 5
     assert answer.get("e") is None
+
+
+def test_an_answer_is_result_id_and_version_and_nothing_of_the_request(
+    agent, connection, calc
+):
+    # MSG-6
+    answer = connection.request(agent, f"{calc}/add", [5], i="mine")
+    assert answer == {"r": 5, "i": "mine", "v": PROTOCOL}
+
+
+def test_an_error_is_answered_without_a_result(agent, connection, calc):
+    answer = connection.request(agent, f"{calc}/fail", ["no"], i="mine")
+    assert answer == {"e": {"message": "no"}, "i": "mine", "v": PROTOCOL}
+
+
+def test_a_function_that_returns_nothing_is_answered_without_a_result(
+    agent, connection, calc
+):
+    answer = connection.request(agent, f"{calc}/nothing", i="mine")
+    assert answer == {"i": "mine", "v": PROTOCOL}
+
+
+def test_the_second_answer_of_a_promise_is_result_id_and_version(
+    agent, connection, calc
+):
+    promise = connection.request(agent, f"{calc}/later", ["done"])["r"]
+    second = connection.answer(promise, "the second answer")
+    assert second == {"r": "done", "i": promise, "v": PROTOCOL}
+    promise = connection.request(agent, f"{calc}/fail_later", ["no"])["r"]
+    second = connection.answer(promise, "the second answer")
+    assert second == {"e": {"message": "no"}, "i": promise, "v": PROTOCOL}
+
+
+@pytest.mark.parametrize(
+    "sender",
+    [
+        "other/somebody/secret",
+        "test/somebody",
+        "test/somebody/secret/more",
+        "test//secret",
+        "test/somebody/",
+        "test/+/secret",
+        "test/somebody/#",
+        "test/somebody/__agentInfo__",
+        5,
+        ["test/somebody/secret"],
+    ],
+    ids=repr,
+)
+def test_a_request_whose_sender_is_no_connection_of_the_domain_is_ignored(
+    agent, connection, calc, sender
+):
+    # MSG-2, SEC-2: there is no safe place to answer, so nothing is done
+    connection.send(agent, f"{calc}/add", [1], s=sender)
+    assert connection.call(agent, f"{calc}/value") == 0
+
+
+@pytest.mark.parametrize(
+    "function", ["_hidden", "__init__", "__class__", "__dict__", "version", "name"]
+)
+def test_only_the_functions_the_class_info_lists_are_reached(
+    agent, connection, calc, function
+):
+    # CALL-1, SEC-3: whatever the object behind the instance happens to have
+    answer = connection.request(agent, f"{calc}/{function}")
+    assert error_message(answer) == f"Could not find function: {function}"
+
+
+def test_what_an_event_emitter_does_to_its_listeners_is_not_offered(agent, connection):
+    # SEC-3: an emit would fake events to every subscriber
+    info = connection.class_info(agent, "Emitter")
+    offered = {"on", "add_listener", "once", "remove_listener", "remove_all_listeners"}
+    assert set(info["memberFunctions"]) == offered | {"trigger", "count"}
+    emitter = f"Emitter/{connection.create(agent, 'Emitter')}"
+    for function in ("emit", "listeners", "event_names", "listens_to"):
+        answer = connection.request(agent, f"{emitter}/{function}", ["changed"])
+        assert error_message(answer) == f"Could not find function: {function}"
 
 
 def test_the_answer_carries_the_id_of_the_request(agent, connection, calc):
@@ -109,7 +186,7 @@ def test_an_unknown_function_of_an_instance_is_answered_with_an_error(
     agent, connection, calc
 ):
     answer = connection.request(agent, f"{calc}/doesNotExist")
-    assert "doesNotExist" in error_message(answer)
+    assert error_message(answer) == "Could not find function: doesNotExist"
 
 
 def test_a_request_for_an_unknown_instance_is_not_answered(agent, connection):

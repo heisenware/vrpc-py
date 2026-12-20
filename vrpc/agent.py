@@ -310,8 +310,11 @@ class VrpcAgent(EventEmitter):
         # the topic says what is called, not the payload (MSG-1)
         json_obj["c"] = class_name if instance == "__static__" else instance
         json_obj["f"] = method
+        # a request from somebody who is no connection of the domain has no
+        # safe place for its answer: nothing is done for it (MSG-2, SEC-2)
         sender = json_obj.get("s")
-        sender = sender if isinstance(sender, str) and sender else None
+        if not self._is_connection_id(sender):
+            return
         is_create = method in ("__createShared__", "__createIsolated__")
         # the instance a create or a delete names, and what it was before
         args = json_obj.get("a")
@@ -321,7 +324,7 @@ class VrpcAgent(EventEmitter):
         must_track = VrpcAdapter._call(json_obj)
         is_done = "e" not in json_obj
 
-        if must_track and sender:
+        if must_track:
             await self._watch(sender)
         if is_create and is_done:
             # the instance takes requests before its creator learns of it,
@@ -329,7 +332,7 @@ class VrpcAgent(EventEmitter):
             await self._client.subscribe(
                 self._instance_topic(class_name, name), qos=self.qos
             )
-            if sender and not known:
+            if not known:
                 await self._watch(sender)
                 is_isolated = VrpcAdapter._instances[name]["is_isolated"]
                 owned = self._isolated_instances if is_isolated else self._shared_instances
@@ -339,10 +342,13 @@ class VrpcAgent(EventEmitter):
             class_name = known["class_name"]
             await self._forget_instance(class_name, name)
 
-        if sender:
-            await self._client.publish(
-                sender, VrpcAdapter._encode(json_obj), qos=self.qos
-            )
+        # the result or the error, the request's id and the agent's version,
+        # nothing of the request (MSG-6). What returned nothing has no result.
+        answer = {"e": json_obj["e"]} if not is_done else {}
+        if is_done and json_obj.get("r") is not None:
+            answer["r"] = json_obj["r"]
+        answer.update(i=json_obj.get("i"), v=VRPC_PROTOCOL_VERSION)
+        await self._client.publish(sender, VrpcAdapter._encode(answer), qos=self.qos)
         if is_done and (method == "__createShared__" or is_deleted):
             await self._publish_class_infos(class_name)
 
@@ -362,6 +368,18 @@ class VrpcAgent(EventEmitter):
         self._watched.discard(client_id)
         await self._client.unsubscribe(topic)
         self.emit("clientGone", client_id)
+
+    def _is_connection_id(self, sender):
+        """<domain>/<mqttClientId>/<secret>: three levels, none empty or a wildcard"""
+        if not isinstance(sender, str) or "+" in sender or "#" in sender:
+            return False
+        levels = sender.split("/")
+        return (
+            len(levels) == 3
+            and levels[0] == self.domain
+            and all(levels)
+            and levels[2] != "__agentInfo__"
+        )
 
     async def _watch(self, client_id):
         """Subscribes the presence of a connection that holds something here"""
@@ -399,17 +417,23 @@ class VrpcAgent(EventEmitter):
                 return
             topic = topic[5:]
         message = {key: data[key] for key in ("a", "r", "e", "i") if key in data}
+        if "r" in message and message["r"] is None:
+            del message["r"]
+        message["v"] = VRPC_PROTOCOL_VERSION
         try:
             payload = json.dumps(message, allow_nan=False)
         except (TypeError, ValueError) as e:
+            what = "result" if "a" not in message else "arguments of this callback"
+            error = {"message": f"The {what} cannot be encoded as JSON: {e}"}
             if "a" in message:
-                logger.error(
-                    f"The arguments of a call to {topic} cannot be encoded as"
-                    f" JSON, it is not sent: {e}"
-                )
-                return
-            error = {"message": f"The result cannot be encoded as JSON: {e}"}
-            payload = json.dumps({"i": message.get("i"), "e": error})
+                logger.error(f"{error['message']} ({topic})")
+                # An undeliverable notice in place of the callback. A caller
+                # of an older protocol would take it for a callback without
+                # arguments, so it gets nothing (CALL-10).
+                if data.get("version", 0) < 4:
+                    return
+            notice = {"i": message.get("i"), "e": error, "v": VRPC_PROTOCOL_VERSION}
+            payload = json.dumps(notice)
 
         try:
             running = asyncio.get_running_loop()
