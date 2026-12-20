@@ -352,3 +352,26 @@ async def test_a_subscription_the_broker_refuses_is_told_and_tried_again(
         assert again[1]["topics"] == ["test/+/__agentInfo__"]
     finally:
         await client.end()
+
+
+async def test_a_client_comes_back_with_another_token(start_client, start_fake_broker):
+    broker = start_fake_broker()
+    client = await start_client(broker, token="first")
+    await client.reconnect_with_token("second")
+    passwords = [connect["password"] for connect in broker.all("connect")]
+    assert passwords == ["first", "second"]
+    # the same connection, as far as agents are concerned
+    wills = [connect["will"]["topic"] for connect in broker.all("connect")]
+    assert wills[0] == wills[1] == f"{client.get_connection_id()}/__clientInfo__"
+
+
+async def test_new_credentials_are_what_the_next_connection_logs_in_with(
+    start_client, start_fake_broker
+):
+    broker = start_fake_broker()
+    client = await start_client(broker, username="anna", password="old")
+    client.update_credentials(password="new")
+    broker.drop()
+    await eventually(lambda: len(broker.all("connect")) == 2, "it to come back", 8)
+    logins = [(c["username"], c["password"]) for c in broker.all("connect")]
+    assert logins == [("anna", "old"), ("anna", "new")]

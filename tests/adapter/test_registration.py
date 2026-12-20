@@ -372,3 +372,141 @@ def test_meta_data_is_what_json_can_carry(klass):
     VrpcAdapter.register(klass)
     meta = VrpcAdapter.get_meta_data(klass.__name__)
     assert json.loads(json.dumps(meta)) == meta
+
+
+# --- a class offered in part (protocol, section 16.5) ---
+
+
+class Part:
+    def __init__(self, options=None):
+        """Makes one"""
+        self.options = options
+
+    def read(self):
+        """
+        What it holds
+
+        :nosideeffects:
+        """
+
+    def write(self, value):
+        """Changes what it holds"""
+
+    @staticmethod
+    def unit():
+        return "bar"
+
+
+def published(class_name):
+    entry = VrpcAdapter._function_registry[class_name]
+    return entry["member_functions"], entry["static_functions"], sorted(entry["meta"])
+
+
+def test_include_offers_what_it_names():
+    VrpcAdapter.register(Part, include=["read", "unit"])
+    assert published("Part") == (
+        ["read"],
+        ["unit", "__callAll__", "__callMatching__"],
+        ["read"],
+    )
+
+
+def test_exclude_offers_all_else():
+    VrpcAdapter.register(Part, exclude=["write", "@create", "@delete"])
+    assert published("Part") == (
+        ["read"],
+        ["unit", "__callAll__", "__callMatching__"],
+        ["read"],
+    )
+
+
+def test_what_stands_for_the_reserved_functions_is_read_out():
+    VrpcAdapter.register(Part, include=["read", "@create", "@delete"])
+    assert published("Part")[1] == [
+        "__createIsolated__",
+        "__createShared__",
+        "__callAll__",
+        "__callMatching__",
+        "__delete__",
+    ]
+    assert "__createShared__" in published("Part")[2]
+    VrpcAdapter.register(Part, include=["@createIsolated"])
+    assert published("Part") == ([], ["__createIsolated__"], ["__createShared__"])
+
+
+def test_what_is_declared_free_of_side_effects_is_named_at_once():
+    VrpcAdapter.register(
+        Part, include=["@nosideeffects"], meta={"unit": {"nosideeffects": True}}
+    )
+    assert published("Part")[:2] == (["read"], ["unit", "__callAll__", "__callMatching__"])
+
+
+@pytest.mark.parametrize(
+    "lists, message",
+    [
+        ({"include": ["read"], "exclude": ["write"]}, "are both given"),
+        ({"include": "read"}, "takes a list of function names"),
+        ({"exclude": ["read", 5]}, "takes a list of function names"),
+        ({"include": ["raed"]}, 'names "raed", which is no function'),
+        ({"exclude": ["_hidden"]}, 'names "_hidden", which is no function'),
+    ],
+)
+def test_a_list_that_cannot_be_right_fails_the_registration(lists, message):
+    # a list that is misread would publish or hide by accident
+    with pytest.raises(ValueError, match=message):
+        VrpcAdapter.register(Part, **lists)
+    assert VrpcAdapter.get_available_classes() == []
+
+
+def test_a_registered_instance_is_offered_in_part_as_well():
+    VrpcAdapter.register_instance(Part(), "Part", "part", include=["read"])
+    assert published("Part") == (["read"], [], [])
+    assert VrpcAdapter._instances["part"]["functions"] == ["read"]
+    with pytest.raises(ValueError, match="no request makes or deletes"):
+        VrpcAdapter.register_instance(Part(), "Other", "other", include=["@create"])
+
+
+# --- validated construction (protocol, section 16.4) ---
+
+SCHEMA = {
+    "type": "object",
+    "properties": {
+        "name": {"type": "string"},
+        "size": {"type": "integer", "minimum": 0, "default": 3},
+    },
+    "required": ["name"],
+}
+
+
+def test_a_schema_validates_what_a_constructor_is_given():
+    pytest.importorskip("jsonschema")
+    VrpcAdapter.register(Part, schema=SCHEMA)
+    with pytest.raises(ValueError, match="'name' is a required property"):
+        VrpcAdapter.create("Part", "part", [{}])
+    with pytest.raises(ValueError, match="-1 is less than the minimum of 0"):
+        VrpcAdapter.create("Part", "part", [{"name": "a", "size": -1}])
+    with pytest.raises(ValueError):
+        VrpcAdapter.create("Part", "part")
+    assert VrpcAdapter.get_available_instances("Part") == []
+
+
+def test_a_schema_fills_in_its_defaults():
+    pytest.importorskip("jsonschema")
+    VrpcAdapter.register(Part, schema=SCHEMA)
+    made = VrpcAdapter.create("Part", "part", [{"name": "a"}])
+    assert made.options == {"name": "a", "size": 3}
+    made = VrpcAdapter.create("Part", "other", [{"name": "b", "size": 7}])
+    assert made.options == {"name": "b", "size": 7}
+
+
+def test_what_is_no_schema_fails_the_registration():
+    pytest.importorskip("jsonschema")
+    with pytest.raises(Exception):
+        VrpcAdapter.register(Part, schema={"type": "nonsense"})
+    assert VrpcAdapter.get_available_classes() == []
+
+
+def test_with_new_is_taken_and_means_nothing():
+    # what JavaScript needs to tell a class from a function, Python does not
+    VrpcAdapter.register(Part, True, False)
+    assert VrpcAdapter.create("Part", "part").options is None

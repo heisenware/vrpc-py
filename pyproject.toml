@@ -37,11 +37,16 @@ dependencies = [
 
 # Optional dependencies for development and testing
 [project.optional-dependencies]
+# Validates what a constructor is given against a JSON Schema
+schema = [
+    "jsonschema>=4.0"
+]
 test = [
     "pytest",
     "pytest-asyncio",
     "pytest-mock",
-    "paho-mqtt>=2.0"
+    "paho-mqtt>=2.0",
+    "jsonschema>=4.0"
 ]
 
 [project.urls]

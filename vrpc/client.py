@@ -168,7 +168,7 @@ class VrpcClient(EventEmitter):
         self,
         domain: str,
         agent: str = "*",
-        broker: str = "mqtts://vrpc.io:8883",
+        broker: str = "mqtts://broker.hivemq.com:8883",
         username: str = None,
         password: str = None,
         token: str = None,

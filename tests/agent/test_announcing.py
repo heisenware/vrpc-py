@@ -27,6 +27,9 @@ CLASSES = [
     "Exited",
     "Broken",
     "Gauge",
+    "Shown",
+    "Kept",
+    "Watched",
     "Slow",
     "Program",
 ]

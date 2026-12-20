@@ -492,6 +492,58 @@ class Gauge:
         return "bar"
 
 
+class Part:
+    """A class of which a program offers a part"""
+
+    def __init__(self, value=0):
+        """
+        Makes one
+
+        :param value: what it holds
+        """
+        self._value = value
+
+    def read(self):
+        """
+        What it holds
+
+        :nosideeffects:
+        """
+        return self._value
+
+    def write(self, value):
+        """Changes what it holds"""
+        self._value = value
+
+    def reset(self):
+        self._value = 0
+
+    @staticmethod
+    def unit():
+        """
+        What it is measured in
+
+        :nosideeffects:
+        """
+        return "bar"
+
+    @staticmethod
+    def calibrate():
+        return True
+
+
+class Shown(Part):
+    """Offers what a list names"""
+
+
+class Kept(Part):
+    """Offers all but what a list names"""
+
+
+class Watched(Part):
+    """Offers what changes nothing"""
+
+
 class Slow:
     """Keeps the program busy"""
 
@@ -559,6 +611,11 @@ for klass in (
     Program,
 ):
     VrpcAdapter.register(klass)
+
+# classes offered in part (protocol, section 16.5)
+VrpcAdapter.register(Shown, include=["read", "unit", "@createShared", "@delete"])
+VrpcAdapter.register(Kept, exclude=["reset", "calibrate", "@createIsolated"])
+VrpcAdapter.register(Watched, include=["@nosideeffects"])
 
 
 if __name__ == "__main__":

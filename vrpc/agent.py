@@ -53,7 +53,7 @@ class VrpcAgent(EventEmitter):
         self,
         agent: str = None,
         domain: str = "vrpc",
-        broker: str = "mqtts://vrpc.io:8883",
+        broker: str = "mqtts://broker.hivemq.com:8883",
         username: str = None,
         password: str = None,
         token: str = None,
@@ -129,13 +129,17 @@ class VrpcAgent(EventEmitter):
             "-b",
             "--broker",
             help="Broker URL",
-            default=defaults.get("broker", "mqtts://vrpc.io:8883"),
+            default=defaults.get("broker", "mqtts://broker.hivemq.com:8883"),
         )
         parser.add_argument(
             "-u", "--username", help="MQTT username", default=defaults.get("username")
         )
         parser.add_argument(
-            "-p", "--password", help="MQTT password", default=defaults.get("password")
+            "-p",
+            "-P",
+            "--password",
+            help="MQTT password",
+            default=defaults.get("password"),
         )
         parser.add_argument(
             "-t", "--token", help="VRPC access token", default=defaults.get("token")
@@ -155,6 +159,7 @@ class VrpcAgent(EventEmitter):
         )
         parser.add_argument(
             "-v",
+            "-V",
             "--version",
             help="User-defined agent version",
             default=defaults.get("version", ""),

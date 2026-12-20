@@ -80,7 +80,7 @@ def test_an_agent_needs_a_domain():
 def test_an_agent_without_options_serves_the_public_domain():
     agent = VrpcAgent()
     assert agent.domain == "vrpc"
-    assert agent.broker == "mqtts://vrpc.io:8883"
+    assert agent.broker == "mqtts://broker.hivemq.com:8883"
 
 
 def test_an_agent_without_a_name_is_named_after_where_it_runs():

@@ -13,7 +13,7 @@ from docstring_parser import parse
 from nanoid import generate as nanoid
 from pyee.asyncio import AsyncIOEventEmitter
 
-from . import _pattern, registrations
+from . import _function_list, _pattern, registrations
 from .registrations import Registrations
 
 logger = logging.getLogger(__name__)
@@ -112,14 +112,36 @@ class VrpcAdapter:
                     logger.warning(f"Failed to auto-register from {file_path}: {e}")
 
     @classmethod
-    def register(cls, code, only_public=True, with_new=True, schema=None, meta=None):
+    def register(
+        cls,
+        code,
+        only_public=True,
+        with_new=True,
+        schema=None,
+        meta=None,
+        include=None,
+        exclude=None,
+    ):
         """
         Registers a class, given as class or as a module path.
 
-        `meta` declares meta data per function for code whose docstrings
-        cannot carry it, merged over what the docstrings give, e.g.
-        `{"read": {"nosideeffects": True}}`.
+        :param only_public: functions whose name begins with an underscore
+            are not offered
+        :param with_new: has no meaning in Python, where a class is called
+            like any function; taken for programs written for earlier versions
+        :param schema: a JSON Schema the first argument of the constructor is
+            validated against, and whose defaults it gets. Needs the package
+            jsonschema (`pip install vrpc[schema]`).
+        :param meta: declares meta data per function for code whose
+            docstrings cannot carry it, merged over what the docstrings give,
+            e.g. `{"read": {"nosideeffects": True}}`
+        :param include: offers these functions and no other. `@nosideeffects`
+            stands for all that are declared free of side effects, `@create`
+            (or `@createShared`, `@createIsolated`) and `@delete` for making
+            and deleting instances by request.
+        :param exclude: offers all functions but these
         """
+        options = (only_public, schema, meta, include, exclude)
         if isinstance(code, str):
             abs_path = Path(code).resolve()
             if not abs_path.exists():
@@ -131,20 +153,41 @@ class VrpcAdapter:
 
             found_class = getattr(module, module_name, None)
             if inspect.isclass(found_class):
-                cls._register_class(found_class, only_public, with_new, schema, meta)
+                cls._register_class(found_class, *options)
             else:
                 for name, obj in inspect.getmembers(module):
                     if inspect.isclass(obj) and obj.__module__ == module_name:
-                        cls._register_class(obj, only_public, with_new, schema, meta)
+                        cls._register_class(obj, *options)
                         break
         elif inspect.isclass(code):
-            cls._register_class(code, only_public, with_new, schema, meta)
+            cls._register_class(code, *options)
         else:
             raise TypeError("Registration requires a class or a module path string.")
 
     @classmethod
-    def register_instance(cls, obj, class_name, instance, only_public=True, meta=None):
+    def register_instance(
+        cls,
+        obj,
+        class_name,
+        instance,
+        only_public=True,
+        meta=None,
+        include=None,
+        exclude=None,
+    ):
+        """
+        Registers an object the program made itself as an instance of a
+        class of that name. No request makes or deletes instances of it;
+        `meta`, `include` and `exclude` are those of register().
+        """
+        what = f"instance {instance}"
+        selection = _function_list.given(include, exclude, what)
         member_functions, _ = cls._extract_functions(obj.__class__, only_public)
+        meta = cls._compose_meta({}, meta, member_functions)
+        if selection:
+            _, member_functions, meta = _function_list.publish(
+                selection, [], member_functions, meta, what
+            )
         cls._check_instance_name(instance)
         cls._check_class_name(class_name)
         if instance == class_name:
@@ -155,11 +198,10 @@ class VrpcAdapter:
         if class_name not in cls._function_registry:
             cls._function_registry[class_name] = {
                 "Klass": obj.__class__,
-                "with_new": True,
                 "static_functions": [],
                 "member_functions": member_functions,
                 "schema": None,
-                "meta": cls._compose_meta({}, meta, member_functions),
+                "meta": meta,
             }
             cls._emitter.emit("register", {"className": class_name})
 
@@ -291,19 +333,30 @@ class VrpcAdapter:
             )
 
     @classmethod
-    def _register_class(cls, klass, only_public, with_new, schema, declared=None):
+    def _register_class(
+        cls, klass, only_public, schema, declared=None, include=None, exclude=None
+    ):
         class_name = klass.__name__
+        what = f"class {class_name}"
         cls._check_class_name(class_name)
+        selection = _function_list.given(include, exclude, what)
+        if schema is not None:
+            cls._validator(schema)
         member_functions, static_functions = cls._extract_functions(klass, only_public)
         static_functions += _RESERVED
 
         meta = cls._compose_meta(
             cls._parse_docstrings(klass), declared, static_functions + member_functions
         )
+        if selection:
+            # a class offered in part lists what it offers, and nothing else
+            # is reached (protocol, section 16.5)
+            static_functions, member_functions, meta = _function_list.publish(
+                selection, static_functions, member_functions, meta, what
+            )
 
         cls._function_registry[class_name] = {
             "Klass": klass,
-            "with_new": with_new,
             "static_functions": static_functions,
             "member_functions": member_functions,
             "schema": schema,
@@ -713,7 +766,35 @@ class VrpcAdapter:
         registry_entry = cls._function_registry.get(class_name)
         if not registry_entry:
             raise ValueError(f'"{class_name}" is not a registered class')
+        if registry_entry["schema"] is not None:
+            # the first argument, an object of options (protocol, 16.4)
+            validator = cls._validator(registry_entry["schema"])
+            errors = list(validator.iter_errors(args[0] if args else None))
+            if errors:
+                raise ValueError("; ".join(error.message for error in errors))
         return registry_entry["Klass"](*args)
+
+    @classmethod
+    def _validator(cls, schema):
+        """Validates against a JSON Schema, and fills in the defaults it names"""
+        try:
+            import jsonschema
+        except ImportError:
+            raise RuntimeError(
+                "A schema needs the package jsonschema: pip install vrpc[schema]"
+            ) from None
+        base = jsonschema.validators.validator_for(schema)
+        base.check_schema(schema)
+        properties = base.VALIDATORS["properties"]
+
+        def with_defaults(validator, wanted, instance, schema):
+            if isinstance(instance, dict):
+                for name, described in wanted.items():
+                    if isinstance(described, dict) and "default" in described:
+                        instance.setdefault(name, described["default"])
+            yield from properties(validator, wanted, instance, schema)
+
+        return jsonschema.validators.extend(base, {"properties": with_defaults})(schema)
 
     @classmethod
     def _delete(cls, instance_id):
