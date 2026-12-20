@@ -67,26 +67,27 @@ def test_the_listeners_of_a_connection_that_left_are_removed(
     # AG-11, EV-14
     emitter = f"Emitter/{connection.create(agent, 'Emitter')}"
     subscriber = connect()
-    subscriber.send(agent, f"{emitter}/on", ["changed", subscriber.subscription()])
-    connection.send(agent, f"{emitter}/on", ["changed", connection.subscription()])
-    until(lambda: connection.call(agent, f"{emitter}/count", ["changed"]) == 2, "both")
-    # the agent watches the connection from here on
-    connection.settle(agent)
+    subscriber.call(agent, f"{emitter}/on", ["gone", subscriber.subscription()])
+    subscriber.call(agent, f"{emitter}/on", ["shared", subscriber.subscription("s2")])
+    connection.call(agent, f"{emitter}/on", ["shared", connection.subscription()])
     leave(subscriber, how)
     until(
-        lambda: connection.call(agent, f"{emitter}/count", ["changed"]) == 1,
+        lambda: connection.call(agent, f"{emitter}/count", ["gone"]) == 0,
         "the listener of the connection that left to be removed",
         3,
     )
-    connection.call(agent, f"{emitter}/trigger", ["changed", 1])
+    # what somebody else subscribed as well stays for them
+    assert connection.call(agent, f"{emitter}/count", ["shared"]) == 1
+    listed = connection.call(agent, f"{emitter}/__registrations__")
+    assert [len(entry["subscriptions"]) for entry in listed] == [1]
+    connection.call(agent, f"{emitter}/trigger", ["shared", 1])
     until(lambda: connection.events() == [[1]], "the event of who stayed")
 
 
 def test_nothing_is_sent_to_a_connection_that_left(agent, connect, connection):
     emitter = f"Emitter/{connection.create(agent, 'Emitter')}"
     subscriber = connect()
-    subscriber.send(agent, f"{emitter}/on", ["changed", subscriber.subscription()])
-    until(lambda: connection.call(agent, f"{emitter}/count", ["changed"]) == 1, "it")
+    subscriber.call(agent, f"{emitter}/on", ["changed", subscriber.subscription()])
     # on a broker that lets anybody listen, somebody else sees what goes there
     connection.subscribe(f"{subscriber.id}/s1")
     subscriber.end()

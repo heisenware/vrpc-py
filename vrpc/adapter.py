@@ -13,13 +13,16 @@ from docstring_parser import parse
 from nanoid import generate as nanoid
 from pyee.asyncio import AsyncIOEventEmitter
 
+from . import registrations
+from .registrations import Registrations
+
 logger = logging.getLogger(__name__)
 
 # What every class offers besides its own static functions (protocol, 5.2)
 _RESERVED = ["__createIsolated__", "__createShared__", "__callAll__", "__delete__"]
 
-# The functions of an event emitter, as Node.js names them and as pyee does
-_ADDERS = {"on", "addListener", "add_listener"}
+# The functions of an event emitter that take listeners back, as Node.js names
+# them and as pyee does
 _REMOVERS = {"off", "removeListener", "remove_listener"}
 _REMOVE_ALL = {"removeAllListeners", "remove_all_listeners"}
 
@@ -32,27 +35,6 @@ _EMITTER_FUNCTIONS = {
     "remove_listener",
     "remove_all_listeners",
 }
-
-
-class _Listener:
-    """
-    What a function gets in place of a subscription id. It hands on what it
-    is called with until it is released, and is silent from then on, whatever
-    the code that still holds it does (protocol, EV-9).
-    """
-
-    def __init__(self, adapter, event_id, instance_id, is_call_all):
-        self._adapter = adapter
-        self._event_id = event_id
-        self._instance_id = instance_id
-        self._is_call_all = is_call_all
-        self.is_released = False
-
-    def __call__(self, *args):
-        if self.is_released:
-            return
-        a = [self._instance_id, *args] if self._is_call_all else list(args)
-        self._adapter._send({"a": a, "i": self._event_id})
 
 
 class VrpcAdapter:
@@ -71,7 +53,8 @@ class VrpcAdapter:
     _process_id = nanoid(size=8)
     # The tasks that wait for promises: a loop does not keep them by itself
     _pending = set()
-    _listeners = {}
+    # The book of who listens to which event (protocol, section 12)
+    _registrations = None
     _must_track_client = False
     # How long a deleted instance gets to give back what it holds, in seconds
     dispose_timeout = 10
@@ -448,6 +431,10 @@ class VrpcAdapter:
             "__createShared__": partial(cls._handle_create, is_isolated=False),
             "__delete__": cls._handle_delete,
             "__callAll__": cls._handle_call_all,
+            "__unsubscribe__": cls._handle_unsubscribe,
+            "__registrations__": cls._handle_registrations,
+            "__end__": cls._handle_end,
+            "__present__": cls._handle_present,
         }
         handler = handlers.get(json_obj.get("f"), cls._handle_call)
         try:
@@ -508,13 +495,34 @@ class VrpcAdapter:
             cls._settle(json_obj, disposal)
 
     @classmethod
+    def _handle_unsubscribe(cls, json_obj):
+        """Withdraws subscriptions of the sender, wherever it holds them (EV-14)"""
+        cls._registrations.unsubscribe(json_obj["a"], json_obj.get("s"))
+        json_obj["r"] = True
+
+    @classmethod
+    def _handle_registrations(cls, json_obj):
+        """Lists the registrations of a class or of an instance (EV-19)"""
+        cls._check_owner(json_obj["c"], json_obj.get("s"))
+        json_obj["r"] = cls._registrations.list(json_obj["c"])
+
+    @classmethod
+    def _handle_end(cls, json_obj):
+        """Ends a registration for all its subscriptions (EV-20)"""
+        cls._check_owner(json_obj["c"], json_obj.get("s"))
+        function, args, by = (json_obj["a"] + [None, None, None])[:3]
+        json_obj["r"] = cls._registrations.end(json_obj["c"], function, args, by)
+
+    @classmethod
+    def _handle_present(cls, json_obj):
+        """How a client of vrpc-js 3.19.0 shows that it is there (AG-14)"""
+        json_obj["r"] = True
+
+    @classmethod
     def _handle_call(cls, json_obj):
         context_name = json_obj["c"]
         func_name = json_obj["f"]
         args = json_obj["a"]
-        subscriptions = [
-            arg for arg in args if isinstance(arg, str) and arg.startswith("__e__")
-        ]
 
         # Only what the class info lists is reached, whatever the object
         # behind the context happens to have (protocol, CALL-1, SEC-3)
@@ -534,17 +542,14 @@ class VrpcAdapter:
         # (protocol, CALL-8, CALL-9, EV-15, EV-16)
         if func_name in _REMOVE_ALL:
             event_name = args[0] if args and isinstance(args[0], str) else None
-            cls._remove_all_listeners(event_name, json_obj.get("s"), context_name)
+            cls._registrations.withdraw_event(context_name, event_name, json_obj.get("s"))
             json_obj["r"] = True
             return
-        if func_name in _REMOVERS and subscriptions:
-            for event_id in subscriptions:
-                cls._withdraw(json_obj.get("s"), context_name, event_id)
-            json_obj["r"] = True
+        if Registrations.carries_event_ids(args):
+            json_obj["r"] = None
+            cls._settle(json_obj, cls._subscribe(json_obj, context_name, target, listed))
             return
-        is_handler = any(
-            isinstance(arg, str) and arg.startswith(("__f__", "__e__")) for arg in args
-        )
+        is_handler = any(isinstance(arg, str) and arg.startswith("__f__") for arg in args)
         if func_name in _REMOVERS and func_name in listed and not is_handler:
             json_obj["r"] = True
             return
@@ -552,16 +557,47 @@ class VrpcAdapter:
         func = getattr(target, func_name, None) if func_name in listed else None
         if not callable(func):
             raise AttributeError(f"Could not find function: {func_name}")
+        cls._settle(json_obj, func(*cls._unwrap_arguments(json_obj, func_name)))
 
-        unwrapped = cls._unwrap_arguments(json_obj, func_name)
-        result = func(*unwrapped)
-        # A function that hands back the listener it was given, as pyee's on()
-        # does, or the object itself to chain calls, as Node's does, has
-        # registered it and nothing else to tell
-        listeners = [arg for arg in unwrapped if isinstance(arg, _Listener)]
-        if listeners and any(result is it for it in [target, *listeners]):
-            result = True
-        cls._settle(json_obj, result)
+    @classmethod
+    def _subscribe(cls, json_obj, context_name, target, listed, is_call_all=False):
+        """
+        A call that carries subscription ids declares subscriptions, or
+        withdraws them. Returns its answer, or what to await for it.
+        """
+        func_name = json_obj["f"] if not is_call_all else json_obj["a"][0]
+        args = json_obj["a"][1:] if is_call_all else json_obj["a"]
+        result, held = cls._registrations.call(
+            json_obj,
+            context_name,
+            context_name,
+            # what the class does not list is not there (CALL-1)
+            target if func_name in listed else None,
+            func_name,
+            args,
+            is_call_all=is_call_all,
+            speaks=partial(cls._speaks, context_name, target),
+            make_callback=lambda callback_id: partial(
+                cls._generate_callback,
+                event_id=callback_id,
+                client_id=json_obj.get("s"),
+                is_call_all=is_call_all,
+                instance_id=context_name,
+                version=json_obj.get("v"),
+            ),
+        )
+        if held:
+            cls._must_track_client = True
+        return result
+
+    @classmethod
+    def _speaks(cls, context_name, target):
+        """Whether a context is still the one that was subscribed (EV-9)"""
+        known = cls._instances.get(context_name)
+        if known:
+            return known["instance"] is target
+        entry = cls._function_registry.get(context_name)
+        return bool(entry) and entry["Klass"] is target
 
     @classmethod
     def _handle_call_all(cls, json_obj):
@@ -573,13 +609,15 @@ class VrpcAdapter:
         class_name = json_obj["c"]
         func_name = json_obj["a"][0] if json_obj["a"] else None
         args = json_obj["a"][1:]
-        subscriptions = [
-            arg for arg in args if isinstance(arg, str) and arg.startswith("__e__")
-        ]
+        is_subscription = Registrations.carries_event_ids(args)
         entry = cls._function_registry.get(class_name)
         if not entry:
             raise ValueError(f"Could not find context: {class_name}")
-        is_remover = func_name in _REMOVERS and bool(subscriptions)
+        is_remover = (
+            is_subscription
+            and isinstance(func_name, str)
+            and registrations.is_remover(func_name, json_obj.get("v"))
+        )
         if not is_remover and func_name not in entry["member_functions"]:
             raise AttributeError(f"Could not find function: {func_name}")
 
@@ -595,10 +633,11 @@ class VrpcAdapter:
             if data["class_name"] != class_name or data["is_isolated"]:
                 continue
             try:
-                if is_remover:
-                    for event_id in subscriptions:
-                        cls._withdraw(json_obj.get("s"), instance_id, event_id)
-                    calls.append(done(instance_id, True))
+                if is_subscription:
+                    val = cls._subscribe(
+                        json_obj, instance_id, data["instance"], data["functions"], True
+                    )
+                    calls.append({"id": instance_id, "val": val})
                     continue
                 if func_name not in data["functions"]:
                     raise AttributeError(f"Could not find function: {func_name}")
@@ -609,10 +648,7 @@ class VrpcAdapter:
                     instance_id=instance_id,
                 )
                 val = getattr(data["instance"], func_name)(*unwrapped)
-                listeners = [arg for arg in unwrapped if isinstance(arg, _Listener)]
-                if listeners and any(val is it for it in [data["instance"], *listeners]):
-                    val = True
-                calls.append(done(instance_id, val))
+                calls.append({"id": instance_id, "val": val})
             except Exception as e:
                 calls.append(failed(instance_id, e))
 
@@ -621,10 +657,10 @@ class VrpcAdapter:
             for call in calls:
                 if cls._is_promise(call.get("val")):
                     try:
-                        call = done(call["id"], await cls._awaitable(call["val"]))
+                        call = {**call, "val": await cls._awaitable(call["val"])}
                     except (Exception, asyncio.CancelledError) as e:
                         call = failed(call["id"], e)
-                results.append(call)
+                results.append(call if "err" in call else done(call["id"], call["val"]))
             return results
 
         try:
@@ -633,7 +669,9 @@ class VrpcAdapter:
             # without an event loop there is nothing to wait for, and no way to
             if any(cls._is_promise(call.get("val")) for call in calls):
                 cls._settle(json_obj, await_all())
-            json_obj["r"] = calls
+            json_obj["r"] = [
+                call if "err" in call else done(call["id"], call["val"]) for call in calls
+            ]
             return
         cls._settle(json_obj, await_all())
 
@@ -671,10 +709,20 @@ class VrpcAdapter:
         known = cls._instances[instance_id]
         event = {"instance": instance_id, "className": known["class_name"]}
         cls._emitter.emit("beforeDelete", event)
-        # its listeners fall silent with it
-        for event_id in list(cls._listeners.get(instance_id, {})):
-            cls._release(instance_id, event_id, is_detached=True)
+        instance = known["instance"]
+        dispose = next(
+            (
+                getattr(instance, name)
+                for name in ("aclose", "close", "__aexit__", "__exit__")
+                if callable(getattr(instance, name, None))
+            ),
+            None,
+        )
         del cls._instances[instance_id]
+        # Its registrations are forgotten, without ended notices, and their
+        # handlers fall silent. What they run its own disposal gives back;
+        # an instance that has none gets the releases the book knows.
+        cls._registrations.forget_context(instance_id, release=dispose is None)
         cls._emitter.emit("delete", event)
         cls._emitter.emit("instanceGone", {**event, "isIsolated": known["is_isolated"]})
 
@@ -684,15 +732,11 @@ class VrpcAdapter:
 
         # What Python has to dispose of an object: closing it, or leaving the
         # with statement it is made for
-        instance = known["instance"]
-        for name in ("aclose", "close", "__aexit__", "__exit__"):
-            dispose = getattr(instance, name, None)
-            if callable(dispose):
-                break
-        else:
+        if dispose is None:
             return None
         try:
-            result = dispose(None, None, None) if name.endswith("exit__") else dispose()
+            is_exit = dispose.__name__.endswith("exit__")
+            result = dispose(None, None, None) if is_exit else dispose()
         except Exception as e:
             failed(e)
             return None
@@ -790,36 +834,22 @@ class VrpcAdapter:
     def _unwrap_arguments(
         cls, json_obj, func_name=None, is_call_all=False, instance_id=None
     ):
-        unwrapped = []
-        client_id = json_obj.get("s")
+        """Puts a function in place of every one-shot callback (CALL-5)"""
         context = instance_id if is_call_all else json_obj.get("c")
         args = json_obj.get("a", [])[1:] if is_call_all else json_obj.get("a", [])
-
-        for arg in args:
-            if isinstance(arg, str) and arg.startswith("__f__"):
-                unwrapped.append(
-                    partial(
-                        cls._generate_callback,
-                        event_id=arg,
-                        client_id=client_id,
-                        is_call_all=is_call_all,
-                        instance_id=context,
-                        version=json_obj.get("v"),
-                    )
-                )
-            elif isinstance(arg, str) and arg.startswith("__e__"):
-                cls._must_track_client = True
-                event_name = None
-                if func_name in _ADDERS and args and args[0] is not arg:
-                    event_name = args[0]
-                unwrapped.append(
-                    cls._register_listener(
-                        client_id, context, arg, event_name, is_call_all, func_name
-                    )
-                )
-            else:
-                unwrapped.append(arg)
-        return unwrapped
+        return [
+            partial(
+                cls._generate_callback,
+                event_id=arg,
+                client_id=json_obj.get("s"),
+                is_call_all=is_call_all,
+                instance_id=context,
+                version=json_obj.get("v"),
+            )
+            if isinstance(arg, str) and arg.startswith("__f__")
+            else arg
+            for arg in args
+        ]
 
     @classmethod
     def _generate_callback(
@@ -839,67 +869,14 @@ class VrpcAdapter:
         cls._send(message)
 
     @classmethod
-    def _register_listener(
-        cls, client_id, instance_id, event_id, event_name, is_call_all, function=None
-    ):
-        entry = cls._listeners.setdefault(instance_id, {}).get(event_id)
-        if entry is None:
-            entry = {
-                "event": event_name,
-                "function": function,
-                "clients": [],
-                "listener": _Listener(cls, event_id, instance_id, is_call_all),
-            }
-            cls._listeners[instance_id][event_id] = entry
-        if client_id not in entry["clients"]:
-            entry["clients"].append(client_id)
-        return entry["listener"]
-
-    @classmethod
-    def _withdraw(cls, client_id, instance_id, event_id):
-        """A client no longer wants what a listener hears; the last one out releases it"""
-        entry = cls._listeners.get(instance_id, {}).get(event_id)
-        if not entry or client_id not in entry["clients"]:
-            return
-        entry["clients"].remove(client_id)
-        if not entry["clients"]:
-            cls._release(instance_id, event_id)
-
-    @classmethod
-    def _release(cls, instance_id, event_id, is_detached=False):
-        """
-        Forgets a listener and silences it. Where the object that holds it is
-        an event emitter, it is taken from there as well.
-        """
-        entry = cls._listeners[instance_id].pop(event_id)
-        if not cls._listeners[instance_id]:
-            del cls._listeners[instance_id]
-        entry["listener"].is_released = True
-        known = cls._instances.get(instance_id)
-        if is_detached or not known or entry["function"] not in _ADDERS:
-            return
-        for name in ("remove_listener", "off", "removeListener"):
-            remover = getattr(known["instance"], name, None)
-            if callable(remover):
-                try:
-                    remover(entry["event"], entry["listener"])
-                except Exception as e:
-                    logger.debug(f"Could not remove a listener of {instance_id}: {e}")
-                return
-
-    @classmethod
-    def _remove_all_listeners(cls, event_name, client_id, instance_id):
-        """Withdraws what a client subscribed on an instance, of one event or of all"""
-        for event_id, entry in list(cls._listeners.get(instance_id, {}).items()):
-            if event_name is None or entry["event"] == event_name:
-                cls._withdraw(client_id, instance_id, event_id)
+    def _publish_event(cls, message, version):
+        """Hands on an event or an ended notice, and which protocol its receiver speaks"""
+        cls._send({**message, "version": version})
 
     @classmethod
     def _unregister_client(cls, client_id):
-        """Called by the Agent when a client drops off"""
-        for instance_id, events in list(cls._listeners.items()):
-            for event_id in list(events):
-                cls._withdraw(client_id, instance_id, event_id)
+        """Called by the Agent when a client drops off: what it subscribed is withdrawn"""
+        cls._registrations.withdraw_client(client_id)
 
     # --- Python Utilities ---
 
@@ -935,3 +912,12 @@ class VrpcAdapter:
             if name in base.__dict__:
                 return base.__module__.split(".")[0] == "pyee"
         return False
+
+
+VrpcAdapter._registrations = Registrations(
+    publish=VrpcAdapter._publish_event,
+    emit=lambda event, data: VrpcAdapter._emitter.emit(event, data),
+    is_emitter=lambda target, function: VrpcAdapter._is_of_emitter(
+        target if inspect.isclass(target) else type(target), function
+    ),
+)

@@ -24,10 +24,13 @@ from .adapter import VrpcAdapter
 
 logger = logging.getLogger(__name__)
 
-VRPC_PROTOCOL_VERSION = 3
+VRPC_PROTOCOL_VERSION = 4
 
 _CLIENT_INFO = "/__clientInfo__"
 _CREATES = ("__createShared__", "__createIsolated__")
+# The functions of the protocol no class info lists: they reach an agent on the
+# static topic of any class (AG-2, AG-14)
+_UNLISTED = ("__unsubscribe__", "__registrations__", "__end__", "__present__")
 
 
 class VrpcAgent(EventEmitter):
@@ -448,20 +451,23 @@ class VrpcAgent(EventEmitter):
             if not isinstance(topic, str) or not topic.startswith("__e__"):
                 return
             topic = topic[5:]
-        message = {key: data[key] for key in ("a", "r", "e", "i") if key in data}
+        message = {key: data[key] for key in ("a", "r", "e", "i", "end") if key in data}
         if "r" in message and message["r"] is None:
             del message["r"]
         message["v"] = VRPC_PROTOCOL_VERSION
         try:
             payload = json.dumps(message, allow_nan=False)
         except (TypeError, ValueError) as e:
-            what = "result" if "a" not in message else "arguments of this callback"
+            what = "result"
+            if "a" in message:
+                is_event = str(message.get("i")).startswith("__e__")
+                what = f"arguments of this {'event' if is_event else 'callback'}"
             error = {"message": f"The {what} cannot be encoded as JSON: {e}"}
             if "a" in message:
                 logger.error(f"{error['message']} ({topic})")
-                # An undeliverable notice in place of the callback. A caller
-                # of an older protocol would take it for a callback without
-                # arguments, so it gets nothing (CALL-10).
+                # An undeliverable notice in place of the callback or the
+                # event. A receiver of an older protocol would take it for
+                # one without arguments, so it gets nothing (CALL-10, EV-22).
                 if data.get("version", 0) < 4:
                     return
             notice = {"i": message.get("i"), "e": error, "v": VRPC_PROTOCOL_VERSION}
@@ -500,7 +506,7 @@ class VrpcAgent(EventEmitter):
 
     def _generate_topics(self):
         """The topics of all requests the agent takes (AG-2)."""
-        topics = []
+        topics = [f"{self.base_topic}/+/__static__/{function}" for function in _UNLISTED]
         for class_name in VrpcAdapter.get_available_classes():
             entry = VrpcAdapter._function_registry.get(class_name, {})
             for func in entry.get("static_functions", []):

@@ -12,6 +12,7 @@ CLASSES = [
     "Caller",
     "Emitter",
     "Signal",
+    "Sensor",
     "Derived",
     "Documented",
     "Promises",
@@ -148,6 +149,15 @@ def test_the_full_class_info_carries_what_the_docstrings_say(agent, connection):
         "name",
         "size",
     ]
+
+
+def test_a_function_that_returns_a_registration_is_declared_an_event_function(
+    agent, connection
+):
+    # CL-8, section 16.3: a client reads it to know which arguments are handlers
+    meta = connection.class_info(agent, "Sensor", concise=False)["meta"]
+    assert meta["on_reading"]["ret"] == {"description": "", "type": "Registration"}
+    assert meta["on_reading"]["params"][0]["name"] == "handler"
 
 
 def test_a_class_without_docstrings_has_empty_meta_data(agent, connection):

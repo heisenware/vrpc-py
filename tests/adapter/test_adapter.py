@@ -16,10 +16,12 @@ def clean_adapter():
     # Setup: runs before the test
     VrpcAdapter._function_registry.clear()
     VrpcAdapter._instances.clear()
+    VrpcAdapter._registrations.clear()
     yield
     # Teardown: runs after the test
     VrpcAdapter._function_registry.clear()
     VrpcAdapter._instances.clear()
+    VrpcAdapter._registrations.clear()
 
 
 # --- Auto-registration Tests ---
@@ -182,7 +184,7 @@ def test_adapter_registers_and_triggers_event_listener():
     json_call = {
         "c": "emitter1",
         "f": "on",
-        "a": ["data", "__e__topic123"],
+        "a": ["data", "__e__client-1/topic123"],
         "s": "client-1",
         "i": "msg-1",
     }
@@ -190,15 +192,14 @@ def test_adapter_registers_and_triggers_event_listener():
 
     # Adapter should report that we need to track this client's lifecycle
     assert must_track is True
-    assert "emitter1" in VrpcAdapter._listeners
-    assert "__e__topic123" in VrpcAdapter._listeners["emitter1"]
+    assert len(VrpcAdapter._registrations.list("emitter1")) == 1
 
     # Trigger the event locally on the Python instance
     instance.trigger("data", 42, "hello")
 
     # Check if the global callback caught it with the correct VRPC payload
     assert len(callbacks_received) == 1
-    assert callbacks_received[0]["i"] == "__e__topic123"
+    assert callbacks_received[0]["i"] == "__e__client-1/topic123"
     assert callbacks_received[0]["a"] == [42, "hello"]
 
 
@@ -211,20 +212,20 @@ def test_adapter_unregisters_event_listener():
         {
             "c": "emitter1",
             "f": "on",
-            "a": ["data", "__e__topic123"],
+            "a": ["data", "__e__client-1/topic123"],
             "s": "client-1",
             "i": "msg-1",
         }
     )
 
-    assert "__e__topic123" in VrpcAdapter._listeners["emitter1"]
+    assert len(VrpcAdapter._registrations.list("emitter1")) == 1
 
     # Simulate the RPC call to remove the listener (like .off("data", callback))
     must_track = VrpcAdapter._call(
         {
             "c": "emitter1",
             "f": "off",
-            "a": ["data", "__e__topic123"],
+            "a": ["data", "__e__client-1/topic123"],
             "s": "client-1",
             "i": "msg-2",
         }
@@ -232,7 +233,7 @@ def test_adapter_unregisters_event_listener():
 
     # off() does not require tracking a new lifecycle
     assert must_track is False
-    assert "emitter1" not in VrpcAdapter._listeners
+    assert VrpcAdapter._registrations.list("emitter1") == []
 
 
 def test_adapter_unregisters_client_on_drop():
@@ -244,20 +245,20 @@ def test_adapter_unregisters_client_on_drop():
         {
             "c": "emitter1",
             "f": "on",
-            "a": ["data", "__e__topic123"],
+            "a": ["data", "__e__client-1/topic123"],
             "s": "client-1",
             "i": "msg-1",
         }
     )
 
-    assert "emitter1" in VrpcAdapter._listeners
+    assert len(VrpcAdapter._registrations.list("emitter1")) == 1
 
     # Simulate client-1 dropping off the MQTT broker unexpectedly
     # This mimics the Agent catching the '__clientInfo__' offline message
     VrpcAdapter._unregister_client("client-1")
 
     # The adapter should have safely wiped the memory and unregistered the function
-    assert "emitter1" not in VrpcAdapter._listeners
+    assert VrpcAdapter._registrations.list("emitter1") == []
 
     # --- __callAll__ Execution Tests  ---
 

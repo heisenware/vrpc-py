@@ -29,8 +29,10 @@ ROOT = Path(__file__).resolve().parent.parent
 AGENT = ROOT / "tests" / "agent" / "agent.py"
 BROKER_IMAGE = "eclipse-mosquitto:2.0.22"
 
-# The protocol version the library under test speaks
-PROTOCOL = 3
+# The protocol version the agent of the library under test speaks, and the
+# connections of the harness with it; and the version its client speaks
+PROTOCOL = 4
+CLIENT_PROTOCOL = 3
 
 # Marks the containers of this run, to remove what an interrupted one left
 LABEL = f"vrpc-py-test-{os.getpid()}"
@@ -772,8 +774,12 @@ class Connection:
         return f"__e__{self.id}/{name}"
 
     def events(self, name="s1"):
-        """The arguments of the events that arrived for a subscription"""
-        return [m["json"]["a"] for m in self.on(f"{self.id}/{name}")]
+        """
+        The arguments of the events that arrived for a subscription: what is
+        no event there is a notice
+        """
+        messages = [m["json"] for m in self.on(f"{self.id}/{name}")]
+        return [message["a"] for message in messages if "a" in message]
 
     def callbacks(self, i):
         """The arguments a one-shot callback was called with, oldest first"""

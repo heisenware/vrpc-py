@@ -114,7 +114,7 @@ def clean_adapter():
     def clean():
         VrpcAdapter._function_registry.clear()
         VrpcAdapter._instances.clear()
-        VrpcAdapter._listeners.clear()
+        VrpcAdapter._registrations.clear()
         VrpcAdapter._callback = None
         VrpcAdapter._emitter.remove_all_listeners()
 

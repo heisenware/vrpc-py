@@ -16,7 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from pyee import EventEmitter
 
-from vrpc import VrpcAdapter, VrpcAgent
+from vrpc import Registration, VrpcAdapter, VrpcAgent
 
 
 class Calc:
@@ -178,6 +178,132 @@ class Signal:
 
     def handlers(self):
         return len(self._handlers)
+
+
+class Sensor:
+    """
+    Tells its readings to who registers for them, and says how to undo each
+    registration: what an event function of protocol 4 does
+    """
+
+    listeners = []
+
+    def __init__(self, reading=0):
+        self._reading = reading
+        self._handlers = []
+        self._endings = []
+        self._calls = 0
+        self._released = 0
+
+    def _register(self, handler, **more):
+        self._calls += 1
+        self._handlers.append(handler)
+
+        def close():
+            self._handlers.remove(handler)
+            self._released += 1
+
+        return Registration(close, **more)
+
+    def on_reading(self, handler) -> Registration:
+        """
+        Calls back with every reading, beginning with the current one
+
+        :param handler: called with the reading
+        """
+        ending = asyncio.get_running_loop().create_future()
+        self._endings.append(ending)
+        return self._register(
+            handler, greet=lambda greeting: greeting(self._reading), ended=ending
+        )
+
+    def on_above(self, limit, handler) -> Registration:
+        """Calls back with the readings above a limit, and answers what it does"""
+        return self._register(
+            lambda reading: reading > limit and handler(reading),
+            value=f"above {limit}",
+        )
+
+    async def on_slow(self, handler, seconds=0.3) -> Registration:
+        """Takes its time to register"""
+        await asyncio.sleep(seconds)
+        return self._register(handler, greet=lambda greeting: greeting(self._reading))
+
+    async def on_broken(self, handler, message="no sensor"):
+        await asyncio.sleep(0.2)
+        raise RuntimeError(message)
+
+    def on_grumpy(self, handler) -> Registration:
+        """Fails to greet"""
+
+        def greet(greeting):
+            raise RuntimeError("no greeting today")
+
+        return self._register(handler, greet=greet)
+
+    def on_sticky(self, handler) -> Registration:
+        """Fails to release"""
+        self._calls += 1
+        self._handlers.append(handler)
+
+        def close():
+            raise RuntimeError("cannot let go")
+
+        return Registration(close)
+
+    def on_both(self, on_reading, on_twice) -> Registration:
+        """Takes two handlers: one for the reading, one for twice the reading"""
+        self._calls += 1
+        both = lambda reading: (on_reading(reading), on_twice(2 * reading))  # noqa: E731
+        self._handlers.append(both)
+
+        def greet(greet_reading, greet_twice):
+            greet_reading(self._reading)
+            greet_twice(2 * self._reading)
+
+        return Registration(lambda: self._handlers.remove(both), greet=greet)
+
+    def subscribe(self, handler):
+        """Knows no way to take a handler back"""
+        self._calls += 1
+        self._handlers.append(handler)
+
+    def read(self, reading):
+        self._reading = reading
+        for handler in list(self._handlers):
+            handler(reading)
+
+    def read_a_set(self):
+        self.read({1, 2})
+
+    def stats(self):
+        return {
+            "handlers": len(self._handlers),
+            "calls": self._calls,
+            "released": self._released,
+        }
+
+    def end(self, reason=None):
+        for ending in self._endings:
+            if not ending.done():
+                ending.set_result(reason)
+
+    def fail(self, message):
+        for ending in self._endings:
+            if not ending.done():
+                ending.set_exception(RuntimeError(message))
+
+    @staticmethod
+    def on_any(handler) -> Registration:
+        """An event function of the class itself"""
+        Sensor.listeners.append(handler)
+        return Registration(lambda: Sensor.listeners.remove(handler))
+
+    @staticmethod
+    def tell_all(value):
+        for listener in list(Sensor.listeners):
+            listener(value)
+        return len(Sensor.listeners)
 
 
 class Base:
@@ -389,6 +515,7 @@ for klass in (
     Caller,
     Emitter,
     Signal,
+    Sensor,
     Derived,
     Documented,
     Promises,

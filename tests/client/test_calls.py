@@ -4,7 +4,7 @@ import asyncio
 
 import pytest
 
-from tests.harness import PROTOCOL, in_thread
+from tests.harness import CLIENT_PROTOCOL, in_thread
 
 
 @pytest.fixture
@@ -101,7 +101,7 @@ async def test_a_request_names_context_function_sender_and_version(
     request = await scripted.request()
     assert request["a"] == [1, "two"]
     assert request["s"] == client.get_client_id()
-    assert request["v"] == PROTOCOL
+    assert request["v"] == CLIENT_PROTOCOL
     assert request["i"]
     scripted.answer(request, r="done")
     assert await call == "done"

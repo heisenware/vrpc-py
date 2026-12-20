@@ -65,8 +65,51 @@ class Signal extends EventEmitter {
   }
 }
 
+/** Tells its readings to who registers for them, as protocol 4 has it */
+class Sensor {
+  constructor (reading = 0) {
+    this._reading = reading
+    this._emitter = new EventEmitter()
+  }
+
+  /**
+   * Calls back with every reading, beginning with the current one
+   * @param {Function} handler
+   * @returns {Registration}
+   */
+  onReading (handler) {
+    this._emitter.on('reading', handler)
+    return {
+      [Symbol.dispose]: () => this._emitter.off('reading', handler),
+      greet: greeting => greeting(this._reading),
+      ended: new Promise((resolve, reject) => {
+        this._emitter.once('end', resolve)
+        this._emitter.once('fail', reject)
+      })
+    }
+  }
+
+  read (reading) {
+    this._reading = reading
+    this._emitter.emit('reading', reading)
+  }
+
+  count () {
+    return this._emitter.listenerCount('reading')
+  }
+
+  end (reason) {
+    this._emitter.emit('end', reason)
+  }
+
+  fail (message) {
+    this._emitter.emit('fail', new Error(message))
+  }
+}
+
 VrpcAdapter.register(Calc)
 VrpcAdapter.register(Signal)
+VrpcAdapter.register(Sensor)
 
 const agent = VrpcAgent.fromCommandline()
 agent.on('error', error => console.error(error.message))
