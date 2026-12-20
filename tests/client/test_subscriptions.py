@@ -4,11 +4,9 @@ and function that listens. It lives until it is withdrawn or ended, and is
 declared again after a loss (protocol, section 12, a client's duties)
 """
 
-import asyncio
-
 import pytest
 
-from tests.harness import PROTOCOL, Heard, eventually, in_thread, unique
+from tests.harness import Heard, eventually, in_thread, unique
 
 
 class Told:

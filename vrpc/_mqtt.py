@@ -148,3 +148,25 @@ class Subscriptions:
             self.refused -= {
                 topic for topic, code in zip(topics, codes) if not is_refused(code)
             }
+
+
+async def stop(runner, is_leaving):
+    """
+    Cancels the task that keeps a connection, and returns once it is done.
+
+    Before Python 3.12 a cancellation gets lost when it arrives just as what
+    the task waits for completes: it is repeated until the task says goodbye.
+    A goodbye that does not come to an end is cut short.
+
+    :param is_leaving: whether the task took the cancellation and says goodbye
+    """
+    loop = asyncio.get_running_loop()
+    leaving_since = None
+    while not runner.done():
+        if not is_leaving():
+            runner.cancel()
+        elif leaving_since is None:
+            leaving_since = loop.time()
+        elif loop.time() - leaving_since > 6:
+            runner.cancel()
+        await asyncio.wait({runner}, timeout=0.2)

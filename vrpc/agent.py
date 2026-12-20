@@ -20,6 +20,7 @@ from ._mqtt import (
     connection_options,
     is_refusal,
     next_delay,
+    stop,
 )
 from .adapter import VrpcAdapter
 
@@ -96,6 +97,7 @@ class VrpcAgent(EventEmitter):
         self._runner = None
         self._tasks = set()
         self._is_ending = False
+        self._is_leaving = False
         self._unregister = False
         # The connections whose presence the agent subscribes (AG-10), the
         # client ids of those that answer probes, and those that have yet
@@ -176,6 +178,7 @@ class VrpcAgent(EventEmitter):
         if self._runner and not self._runner.done():
             raise RuntimeError("The agent serves already")
         self._is_ending = False
+        self._is_leaving = False
         self._loop = asyncio.get_running_loop()
         self._runner = asyncio.ensure_future(self._run())
         # what the program registers, makes and deletes while the agent
@@ -209,10 +212,10 @@ class VrpcAgent(EventEmitter):
         self._unregister = unregister
         runner = self._runner
         if runner and not runner.done():
-            runner.cancel()
-            if runner is not asyncio.current_task():
-                with suppress(asyncio.CancelledError):
-                    await runner
+            if runner is asyncio.current_task():
+                runner.cancel()
+            else:
+                await stop(runner, lambda: self._is_leaving)
         self.emit("end")
 
     def create(
@@ -245,6 +248,7 @@ class VrpcAgent(EventEmitter):
                         # The agent ends, or its program does. A broker sends
                         # a will only for a connection that broke, so the
                         # agent says itself that it is offline (AG-4).
+                        self._is_leaving = True
                         await self._say_goodbye()
                         raise
             except aiomqtt.MqttError as error:

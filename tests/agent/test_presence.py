@@ -206,9 +206,13 @@ def test_a_connection_that_stays_silent_is_treated_as_gone(
     # AG-15: as if its presence said offline
     broker, agent = away(start_agent, start_fake_broker)
     until(lambda: is_deleted(broker, agent), "its instance to be deleted", 5)
-    assert f"{OWNER}/__clientInfo__" in [
-        topic for packet in broker.all("unsubscribe") for topic in packet["topics"]
-    ]
+    # and it is no longer watched
+    until(
+        lambda: f"{OWNER}/__clientInfo__"
+        in [topic for packet in broker.all("unsubscribe") for topic in packet["topics"]],
+        "its presence to be unsubscribed",
+        3,
+    )
 
 
 def test_a_connection_that_answers_the_probe_stays(start_agent, start_fake_broker):

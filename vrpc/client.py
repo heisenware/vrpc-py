@@ -22,6 +22,7 @@ from ._mqtt import (
     connection_options,
     is_refusal,
     next_delay,
+    stop,
 )
 from .nosideeffects import nosideeffects as _is_free_of_side_effects
 from .registrations import canonical, release_twin_of, twins_of
@@ -241,6 +242,7 @@ class VrpcClient(EventEmitter):
         self._tasks = set()
         self._connected = None
         self._is_connected = False
+        self._is_leaving = False
         self._keep_trying = False
         self._failure = None
         self._probe_timer = None
@@ -281,6 +283,7 @@ class VrpcClient(EventEmitter):
         """
         if not self._runner or self._runner.done():
             self._keep_trying = keep_trying
+            self._is_leaving = False
             self._failure = None
             self._connected = asyncio.Event()
             self._runner = asyncio.ensure_future(self._run())
@@ -318,9 +321,10 @@ class VrpcClient(EventEmitter):
             self._probe_timer = None
         runner = self._runner
         if runner and not runner.done():
-            runner.cancel()
-            with suppress(asyncio.CancelledError, Exception):
-                await runner
+            await stop(runner, lambda: self._is_leaving)
+            if not runner.cancelled():
+                # what ended it is nobody's to raise any more
+                runner.exception()
         self._is_connected = False
 
     async def _run(self):
@@ -340,6 +344,7 @@ class VrpcClient(EventEmitter):
                     except asyncio.CancelledError:
                         # A broker sends a will only for a connection that
                         # broke: a client that ends says so itself (CL-4)
+                        self._is_leaving = True
                         await self._say_goodbye()
                         raise
             except aiomqtt.MqttError as error:
