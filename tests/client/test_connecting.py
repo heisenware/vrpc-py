@@ -457,9 +457,17 @@ async def test_a_client_comes_back_when_its_connection_was_cut(
     broker.drop()
     await eventually(lambda: len(broker.connections) == 2, "it to connect again", 8)
     # TR-2: it subscribes afresh
-    await in_thread(broker.quiet)
-    again = [p for p in broker.all("subscribe") if p["connection"] == 2]
-    assert "test/+/__agentInfo__" in [t for packet in again for t in packet["topics"]]
+    await eventually(
+        lambda: "test/+/__agentInfo__"
+        in [
+            topic
+            for packet in broker.all("subscribe")
+            if packet["connection"] == 2
+            for topic in packet["topics"]
+        ],
+        "it to subscribe afresh",
+        8,
+    )
 
 
 async def test_a_subscription_the_broker_refuses_is_told_and_tried_again(

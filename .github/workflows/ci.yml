@@ -11,11 +11,18 @@ on:
 jobs:
   test:
     name: Tests (Python ${{ matrix.python-version }})
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.8", "3.9", "3.10", "3.11", "3.12"]
+        os: [ubuntu-latest]
+        python-version: ["3.10", "3.11", "3.12"]
+        include:
+          # From Ubuntu 26.04 on the runners have no Python before 3.10
+          - os: ubuntu-24.04
+            python-version: "3.8"
+          - os: ubuntu-24.04
+            python-version: "3.9"
 
     steps:
       - name: Checkout Code
@@ -35,17 +42,16 @@ jobs:
           cache: npm
           cache-dependency-path: tests/interop/package-lock.json
 
-      # The tests start brokers of their own, on ports of their own
-      - name: Install mosquitto
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y mosquitto
-          sudo systemctl stop mosquitto
-
       - name: Install Dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -e .[test]
+
+      # The tests start brokers of their own, on ports of their own: mosquitto
+      # in Docker. The one Ubuntu installs may read /etc/mosquitto alone, not
+      # the configuration a test writes (AppArmor, from Ubuntu 26.04 on)
+      - name: Fetch the broker
+        run: docker pull "$(python -c 'from tests.harness import BROKER_IMAGE; print(BROKER_IMAGE)')"
 
       - name: Run Tests
         run: pytest

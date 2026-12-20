@@ -20,7 +20,7 @@ import sys
 import tempfile
 import threading
 import time
-from functools import partial
+from functools import lru_cache, partial
 from pathlib import Path
 
 import paho.mqtt.client as mqtt
@@ -182,6 +182,35 @@ class Process:
             stream.close()
 
 
+@lru_cache(maxsize=None)
+def installed_mosquitto():
+    """
+    The mosquitto installed here, if it may read a configuration of these
+    tests. From Ubuntu 26.04 on AppArmor lets the one of the distribution
+    read /etc/mosquitto and nothing else: there, as where none is installed,
+    the broker runs in Docker.
+    """
+    mosquitto = shutil.which("mosquitto")
+    if not mosquitto:
+        return None
+    with tempfile.TemporaryDirectory(prefix="vrpc-broker-") as directory:
+        # what it reads and refuses, so that it ends at once either way
+        probe = Path(directory) / "probe.conf"
+        probe.write_text("vrpc_probe\n")
+        try:
+            said = subprocess.run(
+                [mosquitto, "-c", str(probe)],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+        except subprocess.TimeoutExpired:
+            return mosquitto
+    if "Unable to open config file" in said.stdout + said.stderr:
+        return None
+    return mosquitto
+
+
 class Broker:
     """A mosquitto, the installed one or else one in Docker"""
 
@@ -202,9 +231,14 @@ class Broker:
         self.tls_url_by_address = f"mqtts://127.0.0.1:{self.tls_port}" if tls else None
         self._dir = Path(tempfile.mkdtemp(prefix="vrpc-broker-"))
         self.certificate = str(self._dir / "cert.pem") if tls else None
-        self._local = shutil.which("mosquitto")
+        self._local = installed_mosquitto()
         if not self._local and not shutil.which("docker"):
-            raise RuntimeError("These tests need a broker: mosquitto or Docker")
+            raise RuntimeError(
+                "These tests need a broker: Docker, or a mosquitto that may read"
+                " a configuration outside /etc/mosquitto"
+                if shutil.which("mosquitto")
+                else "These tests need a broker: mosquitto or Docker"
+            )
         self._process = None
         if tls:
             self._certify()
@@ -266,7 +300,7 @@ class Broker:
 
     def start(self):
         if self._local:
-            command = ["mosquitto", "-c", self._dir / "mosquitto.conf"]
+            command = [self._local, "-c", self._dir / "mosquitto.conf"]
             self._name = None
         else:
             self._name = f"vrpc-broker-{secrets.token_hex(4)}"
