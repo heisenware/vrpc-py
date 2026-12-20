@@ -78,6 +78,8 @@ listed under "Changed" and "Removed".
 
 ### Changed
 
+- Python 3.11 or newer is needed, the versions Python itself still supports.
+  On an older Python pip keeps installing 3.0.3
 - `agent.serve()` no longer raises when the broker cannot be reached: it
   keeps trying, and `offline`, `close`, `reconnect` and `error` tell.
   `end()` makes it return

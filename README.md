@@ -18,7 +18,7 @@ This repository provides both the **Agent** (to expose your Python code) and the
 
 ## Installation
 
-Install VRPC via pip:
+Install VRPC via pip, with Python 3.11 or newer:
 
 ```bash
 pip install vrpc
@@ -79,10 +79,8 @@ other. A function that takes time is a coroutine and awaits what it waits
 for - `await asyncio.sleep(0.5)`, never `time.sleep(0.5)`, which would keep
 the whole agent waiting. Work that really blocks, like a heavy computation or
 a library that knows no `asyncio`, goes to a thread:
-`await asyncio.to_thread(crunch, data)` (before Python 3.9
-`loop.run_in_executor(None, crunch, data)`). Whatever a function returns to
-be awaited - a coroutine, a task, a future - reaches the caller once it is
-done.
+`await asyncio.to_thread(crunch, data)`. Whatever a function returns to be
+awaited - a coroutine, a task, a future - reaches the caller once it is done.
 
 ### 2. Control it from Anywhere (e.g., Python / Node.js / React)
 

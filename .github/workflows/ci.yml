@@ -11,18 +11,13 @@ on:
 jobs:
   test:
     name: Tests (Python ${{ matrix.python-version }})
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest]
-        python-version: ["3.10", "3.11", "3.12"]
-        include:
-          # From Ubuntu 26.04 on the runners have no Python before 3.10
-          - os: ubuntu-24.04
-            python-version: "3.8"
-          - os: ubuntu-24.04
-            python-version: "3.9"
+        # The oldest Python the package takes and the newest there is: what
+        # lies between has not behaved differently from both
+        python-version: ["3.11", "3.15"]
 
     steps:
       - name: Checkout Code

@@ -8,7 +8,7 @@ import math
 import os
 import platform
 import sys
-from argparse import Action, ArgumentParser
+from argparse import ArgumentParser, BooleanOptionalAction
 from contextlib import contextmanager
 from functools import partial
 
@@ -38,22 +38,6 @@ _CREATES = ("__createShared__", "__createIsolated__")
 _UNLISTED = ("__unsubscribe__", "__registrations__", "__end__", "__present__")
 # How much of what arises while the broker is away is kept for when it is back
 _QUEUE_MAXIMUM = 10000
-
-
-class _BooleanOptional(Action):
-    """--name and --no-name: argparse.BooleanOptionalAction, which Python 3.8 lacks"""
-
-    def __init__(self, option_strings, dest, default=None, help=None):
-        names = []
-        for name in option_strings:
-            names += [name, f"--no-{name[2:]}"]
-        super().__init__(names, dest, nargs=0, default=default, help=help)
-
-    def __call__(self, parser, namespace, values, option_string=None):
-        setattr(namespace, self.dest, not option_string.startswith("--no-"))
-
-    def format_usage(self):
-        return " | ".join(self.option_strings)
 
 
 class VrpcAgent(EventEmitter):
@@ -222,7 +206,7 @@ class VrpcAgent(EventEmitter):
             dest="best_effort",
             help="Publishes and subscribes at QoS 0 (the default); --no-bestEffort"
             " uses QoS 1, which rides out short connection losses at some cost.",
-            action=_BooleanOptional,
+            action=BooleanOptionalAction,
             default=defaults.get("best_effort", True),
         )
         parser.add_argument(
