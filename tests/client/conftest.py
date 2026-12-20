@@ -15,26 +15,38 @@ class Scripted:
     what and how the test says
     """
 
-    def __init__(self, connection, functions=("work",), v=PROTOCOL):
+    def __init__(
+        self, connection, functions=("work",), v=PROTOCOL, instances=(), statics=None
+    ):
+        """
+        :param functions: what its class Thing lists, for instances and, if
+            not said otherwise, for the class
+        :param v: the protocol version it claims to speak
+        """
         self.name = unique("scripted")
         self.topic = f"{connection.domain}/{self.name}"
+        self.v = v
         self._connection = connection
+        self._functions = (list(functions), list(functions if statics is None else statics))
         self._retained = [
             f"{self.topic}/__agentInfo__",
             f"{self.topic}/Thing/__classInfoConcise__",
         ]
         connection.subscribe(f"{self.topic}/#")
-        info = {"status": "online", "hostname": "elsewhere", "version": "", "v": v}
-        connection.publish(self._retained[0], info, retain=True)
-        self.announce([], functions, v)
+        self.announce(list(instances))
+        self.status("online")
 
-    def announce(self, instances, functions=("work",), v=PROTOCOL):
+    def status(self, status, retain=True):
+        info = {"status": status, "hostname": "elsewhere", "version": "", "v": self.v}
+        self._connection.publish(self._retained[0], info, retain=retain)
+
+    def announce(self, instances):
         info = {
             "className": "Thing",
             "instances": instances,
-            "memberFunctions": list(functions),
-            "staticFunctions": list(functions),
-            "v": v,
+            "memberFunctions": self._functions[0],
+            "staticFunctions": self._functions[1],
+            "v": self.v,
         }
         self._connection.publish(self._retained[1], info, retain=True)
 
@@ -64,3 +76,17 @@ def scripted(connection):
     agent = Scripted(connection)
     yield agent
     agent.end()
+
+
+@pytest.fixture
+def start_scripted(connection):
+    """Plays agents by hand: start_scripted(**options), see Scripted"""
+    started = []
+
+    def start(**options):
+        started.append(Scripted(connection, **options))
+        return started[-1]
+
+    yield start
+    for agent in started:
+        agent.end()

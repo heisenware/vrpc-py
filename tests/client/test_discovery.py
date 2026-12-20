@@ -1,5 +1,6 @@
 """What a client learns from what agents announce (protocol, CL-3)"""
 
+import asyncio
 import platform
 
 import pytest
@@ -162,3 +163,97 @@ async def test_an_announcement_that_is_no_json_object_harms_nobody(
     connection.publish(f"test/{stranger}/Thing/__classInfoConcise__", payload)
     await in_thread(connection.settle, agent)
     assert await client.call_static("Calc", "version", agent=agent.name) == "1.0"
+
+
+async def test_what_an_agent_offers_can_be_asked_for(start_client, agent, connection):
+    client = await start_client(knows=agent, agent=agent.name)
+    name = await in_thread(connection.create, agent, "Calc")
+    await eventually(
+        lambda: name in client.get_available_instances("Calc"), "the instance"
+    )
+    assert {"Calc", "Signal", "Sensor"} <= set(client.get_available_classes())
+    assert "add" in client.get_available_member_functions("Calc")
+    statics = client.get_available_static_functions("Calc")
+    assert {"version", "__createShared__", "__callMatching__"} <= set(statics)
+    assert client.get_available_instances("DoesNotExist") == []
+    assert client.get_available_classes(agent="nobody") == []
+
+
+async def test_what_an_agent_offers_needs_an_agent_to_be_named(start_client, agent):
+    client = await start_client(knows=agent)
+    with pytest.raises(ValueError, match="explicit agent"):
+        client.get_available_classes()
+    await eventually(
+        lambda: "Calc" in client.get_available_classes(agent=agent.name), "the class"
+    )
+
+
+async def test_an_agent_that_is_offline_offers_nothing_unless_asked_so(
+    start_client, start_agent
+):
+    agent = start_agent()
+    client = await start_client(knows=agent, agent=agent.name)
+    await eventually(lambda: "Calc" in client.get_available_classes(), "the classes")
+    agent.kill()
+    await eventually(lambda: not client.get_available_agents(), "it to go", 5)
+    assert client.get_available_classes() == []
+    assert "Calc" in client.get_available_classes(must_be_online=False)
+    assert "add" in client.get_available_member_functions("Calc", must_be_online=False)
+
+
+async def test_functions_listed_with_their_signatures_are_named_once(
+    start_client, start_scripted
+):
+    # section 16.2: an agent of a language with overloads lists each
+    scripted = start_scripted(functions=("read-number", "read-string", "move-", "stop"))
+    client = await start_client(knows=scripted)
+    await eventually(
+        lambda: client.get_available_classes(scripted.name) == ["Thing"], "the class"
+    )
+    functions = client.get_available_member_functions("Thing", scripted.name)
+    assert functions == ["read", "move", "stop"]
+
+
+async def test_an_agent_that_is_offline_is_unregistered(start_client, start_agent, connect):
+    agent = start_agent()
+    client = await start_client(knows=agent)
+    await eventually(
+        lambda: "Slow" in client.get_available_classes(agent.name), "the classes"
+    )
+    # one that serves is nobody's to clear
+    assert await client.unregister_agent(agent.name) is False
+    agent.kill()
+    await eventually(lambda: agent.name not in client.get_available_agents(), "it to go")
+    assert await client.unregister_agent(agent.name) is True
+    assert agent.name not in client.get_available_agents(must_be_online=False)
+    await asyncio.sleep(0.3)
+    late = connect()
+    await in_thread(late.subscribe, f"{agent.topic}/#")
+    await asyncio.sleep(0.3)
+    assert late.received == []
+    assert await client.unregister_agent(agent.name) is False
+
+
+async def test_a_client_that_only_observes_calls_what_changes_nothing(
+    start_client, agent, connection
+):
+    # section 16.3, META-2
+    name = await in_thread(connection.create, agent, "Gauge", 7)
+    client = await start_client(knows=agent, agent=agent.name, nosideeffects=True)
+    await eventually(lambda: "Slow" in client.get_available_classes(), "the classes")
+    gauge = await client.get_instance(name)
+    assert await gauge.read() == 7
+    assert await client.call_static("Gauge", "unit") == "bar"
+    refusal = "A client that only observes does not call"
+    with pytest.raises(PermissionError, match=refusal):
+        await gauge.reset()
+    with pytest.raises(PermissionError, match=refusal):
+        await client.create("Gauge")
+    with pytest.raises(PermissionError, match=refusal):
+        await client.delete(name)
+    with pytest.raises(PermissionError, match=refusal):
+        await client.call_all("Gauge", "read")
+    with pytest.raises(PermissionError, match=refusal):
+        await client.call_static("Calc", "version")
+    assert await gauge.read() == 7
+    assert name in client.get_available_instances("Gauge")

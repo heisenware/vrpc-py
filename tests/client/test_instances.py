@@ -193,3 +193,89 @@ async def test_call_all_reaches_every_agent_of_the_domain(start_client, start_ag
         ("calc-0", 0),
         ("calc-1", 1),
     ]
+
+
+async def test_an_instance_the_client_has_not_heard_of_fails_at_once_if_asked_so(
+    start_client, agent
+):
+    client = await start_client(knows=agent, timeout=10)
+    started = asyncio.get_running_loop().time()
+    with pytest.raises(ValueError, match="nobody"):
+        await client.get_instance("nobody", no_wait=True)
+    with pytest.raises(ValueError, match="nobody"):
+        await client.delete("nobody", no_wait=True)
+    assert asyncio.get_running_loop().time() - started < 1
+
+
+async def test_the_instances_a_selection_names_are_called(start_client, start_agent):
+    # ALL-4: one request, however many instances
+    agent = start_agent()
+    client = await start_client(knows=agent, agent=agent.name)
+    for number, name in enumerate(("line-1", "line-2", "press-1")):
+        await client.create("Calc", instance=name, args=[number])
+    selected = await client.call_all("Calc", "value", instances="line-*")
+    assert sorted((entry["id"], entry["val"]) for entry in selected) == [
+        ("line-1", 0),
+        ("line-2", 1),
+    ]
+    several = await client.call_all("Calc", "add", [10], instances=["press-1", "line-2"])
+    assert sorted((entry["id"], entry["val"]) for entry in several) == [
+        ("line-2", 11),
+        ("press-1", 12),
+    ]
+
+
+@pytest.mark.parametrize("selection", ["", [], ["a", ""], 5, ["a", 5]], ids=repr)
+async def test_what_is_no_selection_is_refused(client, selection):
+    with pytest.raises(ValueError, match="Invalid selection"):
+        await client.call_all("Calc", "value", instances=selection)
+
+
+async def test_several_agents_are_asked_at_once_and_every_entry_names_its_agent(
+    start_client, start_agent
+):
+    names = [f"edge-{n}" for n in (1, 2)] + ["core-1"]
+    agents = [start_agent(domain="several", name=name) for name in names]
+    client = await start_client(domain="several")
+    await eventually(
+        lambda: all(
+            "Calc" in client.get_system_information().get(name, {}).get("classes", {})
+            for name in names
+        ),
+        "the client to know all",
+    )
+    for number, agent in enumerate(agents):
+        await client.create("Calc", instance=f"calc-{number}", args=[number + 1], agent=agent.name)
+
+    def told(results):
+        return sorted((entry["agent"], entry["id"], entry["val"]) for entry in results)
+
+    everywhere = [("core-1", "calc-2", 3), ("edge-1", "calc-0", 1), ("edge-2", "calc-1", 2)]
+    assert told(await client.call_all("Calc", "value")) == everywhere
+    assert told(await client.call_all("Calc", "value", agent="*")) == everywhere
+    assert told(await client.call_all("Calc", "value", agent="edge-*")) == everywhere[1:]
+    listed = await client.call_all("Calc", "value", agent=["core-1", "edge-2"])
+    assert told(listed) == [everywhere[0], everywhere[2]]
+    one = await client.call_all("Calc", "value", agent="edge-1")
+    assert one == [{"id": "calc-0", "val": 1}]
+
+
+async def test_an_agent_that_fails_as_a_whole_fails_for_its_instances(
+    start_client, start_agent
+):
+    agents = [start_agent(domain="failing") for _ in range(2)]
+    client = await start_client(domain="failing")
+    await eventually(lambda: len(client.get_available_agents()) == 2, "both agents")
+    for number, agent in enumerate(agents):
+        await client.create("Calc", instance=f"calc-{number}", agent=agent.name)
+        await client.create("Signal", instance=f"signal-{number}", agent=agent.name)
+    await eventually(
+        lambda: all(client.get_available_instances("Calc", a.name) for a in agents),
+        "the instances to be listed",
+    )
+    results = await client.call_all("Calc", "doesNotExist", agent="*")
+    assert sorted(entry["id"] for entry in results) == ["calc-0", "calc-1"]
+    assert all(
+        entry["err"] == {"message": "Could not find function: doesNotExist"}
+        for entry in results
+    )

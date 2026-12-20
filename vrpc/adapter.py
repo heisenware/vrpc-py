@@ -564,7 +564,14 @@ class VrpcAdapter:
         func = getattr(target, func_name, None) if func_name in listed else None
         if not callable(func):
             raise AttributeError(f"Could not find function: {func_name}")
-        cls._settle(json_obj, func(*cls._unwrap_arguments(json_obj, func_name)))
+        unwrapped = cls._unwrap_arguments(json_obj, func_name)
+        result = func(*unwrapped)
+        # A function that hands back the callback it was given, as pyee's
+        # once() does, or the object itself to chain calls, has nothing to tell
+        callbacks = [arg for arg in unwrapped if isinstance(arg, partial)]
+        if result is target or any(result is callback for callback in callbacks):
+            result = True
+        cls._settle(json_obj, result)
 
     @classmethod
     def _subscribe(cls, json_obj, context_name, target, listed, is_call_all=False):

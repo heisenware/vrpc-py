@@ -2,11 +2,12 @@
 
 import asyncio
 import platform
+import re
 
 import aiomqtt
 import pytest
 
-from tests.harness import Broker, eventually, free_port, in_thread
+from tests.harness import CLIENT_PROTOCOL, Broker, eventually, free_port, in_thread
 from vrpc import VrpcClient
 
 
@@ -34,23 +35,38 @@ def test_a_domain_or_an_agent_with_a_reserved_character_is_refused():
             VrpcClient(domain="test", agent=f"age{character}nt")
 
 
-def test_a_connection_id_is_the_domain_and_two_more_levels():
-    # CL-1, as far as protocol 3 goes
+def test_a_connection_id_is_domain_mqtt_client_id_and_a_secret():
+    # CL-1
     client = VrpcClient(domain="test")
-    levels = client.get_client_id().split("/")
-    assert len(levels) == 3
-    assert levels[0] == "test"
-    assert all(levels)
+    domain, mqtt_client_id, secret = client.get_connection_id().split("/")
+    assert domain == "test"
+    assert mqtt_client_id == client.mqtt_client_id
+    assert re.fullmatch(r"[A-Za-z0-9_-]{16,}", secret)
+    assert re.fullmatch(r"[^/+#]{1,23}", mqtt_client_id)
 
 
-def test_two_clients_have_connection_ids_of_their_own():
-    ids = {VrpcClient(domain="test").get_client_id() for _ in range(20)}
-    assert len(ids) == 20
+def test_two_clients_have_connection_ids_and_secrets_of_their_own():
+    clients = [VrpcClient(domain="test") for _ in range(20)]
+    assert len({client.get_connection_id() for client in clients}) == 20
+    assert len({client.get_connection_id().split("/")[2] for client in clients}) == 20
 
 
-def test_an_identity_names_the_connection():
-    client = VrpcClient(domain="test", identity="operator-anna")
-    assert client.get_client_id() == f"test/{platform.node()}/operator-anna"
+def test_a_client_may_choose_its_mqtt_client_id():
+    client = VrpcClient(domain="test", mqtt_client_id="hmi-3")
+    assert client.get_connection_id().startswith("test/hmi-3/")
+    for bad in ("a/b", "a+b", "a#b"):
+        with pytest.raises(ValueError, match="one topic level"):
+            VrpcClient(domain="test", mqtt_client_id=bad)
+
+
+def test_the_client_id_names_who_uses_the_client_not_the_connection():
+    # the same for every client of one identity, as agents report it
+    one = VrpcClient(domain="test", identity="operator-anna")
+    two = VrpcClient(domain="test", identity="operator-anna")
+    assert one.get_client_id() == f"test/{platform.node()}/operator-anna"
+    assert two.get_client_id() == one.get_client_id()
+    assert two.get_connection_id() != one.get_connection_id()
+    assert VrpcClient(domain="test").get_client_id() != VrpcClient(domain="test").get_client_id()
 
 
 async def test_connect_returns_once_requests_can_be_sent(broker, agent):
@@ -64,7 +80,7 @@ async def test_connect_returns_once_requests_can_be_sent(broker, agent):
 
 async def test_connect_is_emitted_once_the_client_is_connected(start_client):
     client = await start_client()
-    assert client.get_client_id()
+    assert client.get_connection_id()
 
 
 async def test_connecting_twice_is_connecting_once(start_client, agent):
@@ -167,8 +183,13 @@ async def test_the_will_of_a_client_says_that_its_connection_is_gone(
     broker = start_fake_broker()
     client = await start_client(broker)
     will = broker.all("connect")[0]["will"]
-    assert will["topic"] == f"{client.get_client_id()}/__clientInfo__"
-    assert will["json"]["status"] == "offline"
+    assert will["topic"] == f"{client.get_connection_id()}/__clientInfo__"
+    assert will["json"] == {
+        "status": "offline",
+        "clientId": client.get_client_id(),
+        "v": CLIENT_PROTOCOL,
+    }
+    assert broker.all("connect")[0]["client_id"] == client.mqtt_client_id
 
 
 async def test_the_will_of_a_client_is_not_retained(start_client, start_fake_broker):
@@ -210,11 +231,10 @@ async def test_a_client_subscribes_its_own_topics(start_client, start_fake_broke
     # where its answers, callbacks and events arrive
     broker = start_fake_broker()
     client = await start_client(broker)
-    own = [topic for topic in broker.subscribed() if topic.startswith(client.get_client_id())]
-    assert own in (
-        [f"{client.get_client_id()}/#"],
-        [client.get_client_id(), f"{client.get_client_id()}/+"],
-    )
+    # CL-2: answers on its own topic, events one level below, and never more
+    own = [topic for topic in broker.subscribed() if topic.startswith(client.get_connection_id())]
+    assert own == [client.get_connection_id(), f"{client.get_connection_id()}/+"]
+    assert not [topic for topic in broker.subscribed() if topic.endswith("#")]
 
 
 async def test_requests_are_sent_with_best_effort_by_default(
@@ -240,17 +260,21 @@ async def test_without_best_effort_requests_are_sent_with_qos_1(
 async def test_a_client_that_ends_says_goodbye(start_client, connection):
     # CL-4
     client = await start_client()
-    topic = f"{client.get_client_id()}/__clientInfo__"
+    topic = f"{client.get_connection_id()}/__clientInfo__"
     await in_thread(connection.subscribe, topic)
     await client.end()
     await eventually(lambda: connection.on(topic), "the goodbye")
-    assert connection.on(topic)[0]["json"]["status"] == "offline"
+    assert connection.on(topic)[0]["json"] == {
+        "status": "offline",
+        "clientId": client.get_client_id(),
+        "v": CLIENT_PROTOCOL,
+    }
 
 
 async def test_the_goodbye_of_a_client_is_not_retained(start_client, connect):
     # TR-4
     client = await start_client()
-    topic = f"{client.get_client_id()}/__clientInfo__"
+    topic = f"{client.get_connection_id()}/__clientInfo__"
     await client.end()
     await asyncio.sleep(0.3)
     late = connect()

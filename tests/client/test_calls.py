@@ -100,7 +100,7 @@ async def test_a_request_names_context_function_sender_and_version(
     )
     request = await scripted.request()
     assert request["a"] == [1, "two"]
-    assert request["s"] == client.get_client_id()
+    assert request["s"] == client.get_connection_id()
     assert request["v"] == CLIENT_PROTOCOL
     assert request["i"]
     scripted.answer(request, r="done")
@@ -164,7 +164,7 @@ async def test_a_promise_that_fails_raises(start_client, scripted):
 
 async def test_an_answer_nobody_waits_for_harms_nobody(start_client, scripted):
     client = await start_client(knows=scripted)
-    scripted.answer({"s": client.get_client_id(), "i": "unknown"}, r=1)
+    scripted.answer({"s": client.get_connection_id(), "i": "unknown"}, r=1)
     call = asyncio.ensure_future(client.call_static("Thing", "work", agent=scripted.name))
     scripted.answer(await scripted.request(), r="fine")
     assert await call == "fine"
@@ -175,8 +175,8 @@ async def test_a_message_that_is_no_answer_harms_nobody(start_client, scripted, 
     # TR-5
     client = await start_client(knows=scripted, timeout=2)
     client.on("error", lambda error: None)
-    scripted.say(client.get_client_id(), payload)
-    scripted.say(f"{client.get_client_id()}/s1", payload)
+    scripted.say(client.get_connection_id(), payload)
+    scripted.say(f"{client.get_connection_id()}/s1", payload)
     call = asyncio.ensure_future(client.call_static("Thing", "work", agent=scripted.name))
     scripted.answer(await scripted.request(), r="fine")
     assert await call == "fine"

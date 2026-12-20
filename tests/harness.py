@@ -32,7 +32,7 @@ BROKER_IMAGE = "eclipse-mosquitto:2.0.22"
 # The protocol version the agent of the library under test speaks, and the
 # connections of the harness with it; and the version its client speaks
 PROTOCOL = 4
-CLIENT_PROTOCOL = 3
+CLIENT_PROTOCOL = 4
 
 # Marks the containers of this run, to remove what an interrupted one left
 LABEL = f"vrpc-py-test-{os.getpid()}"

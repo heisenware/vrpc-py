@@ -26,6 +26,7 @@ CLASSES = [
     "AsyncClosed",
     "Exited",
     "Broken",
+    "Gauge",
     "Slow",
     "Program",
 ]

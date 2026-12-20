@@ -461,6 +461,34 @@ class Late:
         return "late"
 
 
+class Gauge:
+    """Says which of its functions change nothing"""
+
+    def __init__(self, value=0):
+        self._value = value
+
+    def read(self):
+        """
+        The value
+
+        :nosideeffects:
+        """
+        return self._value
+
+    def reset(self):
+        """Sets the value back"""
+        self._value = 0
+
+    @staticmethod
+    def unit():
+        """
+        What the value is measured in
+
+        :nosideeffects:
+        """
+        return "bar"
+
+
 class Slow:
     """Keeps the program busy"""
 
@@ -523,6 +551,7 @@ for klass in (
     AsyncClosed,
     Exited,
     Broken,
+    Gauge,
     Slow,
     Program,
 ):

@@ -195,7 +195,7 @@ async def test_a_client_that_ended_is_sent_no_more_events(
     await signal.trigger("changed", 1)
     await heard.times(1)
     # on a broker that lets anybody listen, somebody else sees what goes there
-    await in_thread(connection.subscribe, f"{client.get_client_id()}/+")
+    await in_thread(connection.subscribe, f"{client.get_connection_id()}/+")
     await client.end()
     await in_thread(connection.settle, agent)
     target = f"Signal/{signal.vrpc_instance_id}/trigger"
@@ -204,7 +204,7 @@ async def test_a_client_that_ended_is_sent_no_more_events(
     sent = [
         message
         for message in connection.received
-        if message["topic"].startswith(client.get_client_id())
+        if message["topic"].startswith(client.get_connection_id())
         and not message["topic"].endswith("__clientInfo__")
     ]
     assert sent == []
