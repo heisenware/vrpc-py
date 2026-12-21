@@ -356,9 +356,10 @@ emitted on an event emitter of yours. A handler may be a coroutine function.
 | Event | Meaning |
 | --- | --- |
 | `agent`, `class` (info) | an agent announced itself, or what a class offers |
+| `agentGone`, `classGone` (where) | an agent was unregistered, or a class is no longer offered |
 | `instanceNew`, `instanceGone` (names, where) | shared instances came or went |
 | `ended` (id, reason, by, info) | what a subscription listened to ended |
-| `lost` (id, reason, info) | a subscription is lost with its agent or its instance |
+| `lost` (id, reason, info) | a subscription is lost with its agent, its class or its instance |
 | `healed` (id, info) | a lost subscription is back |
 | `undelivered` (id, error, info) | an event or a callback could not be sent |
 | `connect`, `offline`, `close`, `reconnect`, `error`, `end` | the connection |
@@ -367,8 +368,8 @@ emitted on an event emitter of yours. A handler may be a coroutine function.
 agents that are there has arrived by then. A broker that is not there is
 tried until `timeout` (12 seconds), then `connect()` raises a `TimeoutError`;
 with `connect(keep_trying=True)` the client goes on trying after that.
-`end()` ends the client: its subscriptions are over, and the listeners of
-its events removed.
+`end()` ends the client: its subscriptions are over, `close` and `end` are
+its last events, and the listeners of its events are removed.
 
 `get_available_agents()`, `get_available_classes()`,
 `get_available_instances()`, `get_available_member_functions()` and
@@ -384,11 +385,11 @@ implementation, specifies in
 [docs/spec/protocol.md](https://github.com/heisenware/vrpc-js/blob/master/docs/spec/protocol.md).
 Agents and clients of version 3 are served as before.
 
-Where Python allows, this library behaves as vrpc-js does: the same options,
-events, ids, error texts and command line, under the names Python gives them
-(`call_static` for `callStatic`, seconds for milliseconds, `with` for
-`using`). An agent of either language takes over from one of the other under
-the same name.
+Where Python allows, this library behaves as vrpc-js 3.22.0 does: the same
+options, events, ids, error texts and command line, under the names Python
+gives them (`call_static` for `callStatic`, seconds for milliseconds, `with`
+for `using`). An agent of either language takes over from one of the other
+under the same name.
 
 ## The VRPC Ecosystem
 

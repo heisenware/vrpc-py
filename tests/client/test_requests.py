@@ -522,3 +522,53 @@ async def test_many_names_are_listed_in_part(start_client, agent):
     assert _listed([]) == "none"
     assert _listed(["a", "b"]) == "a, b"
     assert _listed("abcdefghij") == "a, b, c, d, e, f, g, h, ... (10)"
+
+
+# --- why an answer is missing: judged by the topic the request went to ---
+
+
+async def test_no_reason_is_made_up_for_a_call_all_whose_answer_was_lost(
+    start_client, start_scripted
+):
+    # it goes to __callAll__ and only names a member function
+    scripted = start_scripted(instances=["thing-1"], statics=("__callAll__",))
+    client = await start_client(knows=scripted, timeout=0.5)
+    with pytest.raises(TimeoutError) as failure:
+        await client.call_all("Thing", "work", agent=scripted.name)
+    assert str(failure.value) == (
+        f'Function call "Thing::work()" on agent "{scripted.name}" timed out (> 0.5 s)'
+    )
+
+
+async def test_a_call_all_on_a_class_without_it_says_that_the_class_does_not_offer_it(
+    start_client, start_scripted
+):
+    scripted = start_scripted(instances=["thing-1"], statics=("now",))
+    client = await start_client(knows=scripted, timeout=0.5)
+    for function in ("now", "work"):
+        with pytest.raises(TimeoutError) as failure:
+            await client.call_all("Thing", function, agent=scripted.name)
+        assert str(failure.value) == (
+            f'Function call "Thing::{function}()" on agent "{scripted.name}" timed out'
+            f' (> 0.5 s): class "Thing" of agent "{scripted.name}" does not offer'
+            " __callAll__: its class info does not list it"
+        )
+
+
+async def test_a_request_to_an_instance_is_judged_by_the_instances_of_its_class(
+    start_client, start_scripted
+):
+    scripted = start_scripted(instances=["thing-1"])
+    client = await start_client(knows=scripted)
+    name = scripted.name
+    assert client._why_unanswered(name, f"test/{name}/Thing/thing-1/work") == ""
+    assert client._why_unanswered(name, f"test/{name}/Thing/thing-2/work") == (
+        f'agent "{name}" lists no instance "thing-2" - it was deleted, or never existed'
+    )
+    assert client._why_unanswered(name, f"test/{name}/Other/__static__/work") == (
+        f'agent "{name}" is online and offers no class "Other" (it offers: Thing)'
+    )
+    # where it was not told the topic it gives no reason, and does not raise
+    assert client._why_unanswered(name, None) == ""
+    assert client._why_unanswered(name, "test/short") == ""
+

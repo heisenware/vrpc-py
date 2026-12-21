@@ -195,6 +195,34 @@ def test_an_id_names_one_registration_on_a_context(agent, connection, signal):
     assert connection.events() == [[1]]
 
 
+@pytest.mark.parametrize(
+    "first, second", [("on", "add_listener"), ("add_listener", "on")]
+)
+def test_add_listener_is_on_under_one_id(agent, connection, first, second):
+    # section 12.2: a client gives both one id, and the agent keeps one
+    # registration for them, so the second declaration changes nothing (EV-5)
+    emitter = f"Emitter/{connection.create(agent, 'Emitter')}"
+    subscription = connection.subscription()
+    assert connection.call(agent, f"{emitter}/{first}", ["changed", subscription]) is True
+    assert connection.call(agent, f"{emitter}/{second}", ["changed", subscription]) is True
+    listed = connection.call(agent, f"{emitter}/__registrations__")
+    assert [(it["function"], len(it["subscriptions"])) for it in listed] == [(first, 1)]
+    assert connection.call(agent, f"{emitter}/count", ["changed"]) == 1
+    connection.call(agent, f"{emitter}/trigger", ["changed", 1])
+    connection.settle(agent)
+    assert connection.events() == [[1]]
+
+
+@pytest.mark.parametrize("named", ["on", "add_listener"])
+def test_a_registration_is_ended_under_either_name(agent, connection, named):
+    # EV-20
+    emitter = f"Emitter/{connection.create(agent, 'Emitter')}"
+    connection.call(agent, f"{emitter}/on", ["changed", connection.subscription()])
+    assert connection.call(agent, f"{emitter}/__end__", [named, ["changed"]]) is True
+    assert connection.call(agent, f"{emitter}/count", ["changed"]) == 0
+    assert connection.call(agent, f"{emitter}/__end__", [named, ["changed"]]) is False
+
+
 def test_an_id_may_be_held_on_several_contexts(agent, connection, signal):
     other = f"Signal/{connection.create(agent, 'Signal')}"
     subscription = connection.subscription()

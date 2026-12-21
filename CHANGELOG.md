@@ -7,8 +7,8 @@ What a user of the library notices. The format is based on
 
 This version speaks protocol 4, as
 [vrpc-js](https://github.com/heisenware/vrpc-js) from 3.15.0 and vrpc-hpp
-from 3.2.0 do, and behaves as vrpc-js does wherever Python allows: the same
-options, events, ids, error texts and command line. Agents and clients of
+from 3.2.0 do, and behaves as vrpc-js 3.22.0 does wherever Python allows: the
+same options, events, ids, error texts and command line. Agents and clients of
 protocol 3 are served as before. Programs written for 3.0 need the changes
 listed under "Changed" and "Removed".
 
@@ -23,7 +23,13 @@ listed under "Changed" and "Removed".
   (`get_registrations`, `end_registration`), labelled
   (`set_subscriber_label`), and survive losses: a client declares them again
   when its agent or its own connection is back. New client events: `ended`,
-  `lost`, `healed`, `undelivered`
+  `lost`, `healed`, `undelivered`. A subscription whose declaration the
+  agent answered with an error is none: nothing of it stays with the client
+- A client tells when an agent or a class is taken back: `agentGone` for an
+  agent that was unregistered, `classGone` for a class that is no longer
+  offered, after `instanceGone` for its instances. Every connected client
+  forgets what was taken back, as a client that connects later never hears
+  of it
 - An `{"emitter": ..., "event": ...}` contract in place of a handler: events
   are emitted on an event emitter of your own
 - What a function returns to be awaited is answered once it is done: a

@@ -119,7 +119,7 @@ async def test_without_a_batch_each_step_is_announced(serve, connection):
 
 
 async def test_a_class_that_offers_less_is_reached_for_less(serve, connection):
-    # AG-13: the topics of what it no longer offers are unsubscribed
+    # AG-16: the topics of what it no longer offers are unsubscribed
     VrpcAdapter.register(Thing)
     _, _, where = await serve(sync=SYNC)
     await in_thread(connection.ready, where)
@@ -565,6 +565,48 @@ def test_the_program_needs_its_file(tmp_path):
     run = program("-d", "test", cwd=tmp_path)
     assert run.wait() == 1
     assert "Could not find './adapter.py' file" in run.log
+
+
+def test_the_program_names_a_missing_file_as_it_was_given(tmp_path):
+    run = program("-d", "test", "-f", "elsewhere/offered.py", cwd=tmp_path)
+    assert run.wait() == 1
+    assert "Could not find 'elsewhere/offered.py' file" in run.log
+
+
+def test_the_program_loads_a_file_given_by_its_absolute_path(tmp_path, broker, connection):
+    # wherever it is started, and it announces no version when given none
+    (tmp_path / "offered").mkdir()
+    (tmp_path / "started").mkdir()
+    file = tmp_path / "offered" / "adapter.py"
+    file.write_text(ADAPTER)
+    name = unique("program")
+    served = program(
+        "-d", "test", "-a", name, "-b", broker.url, "-f", str(file), cwd=tmp_path / "started"
+    )
+    try:
+        where = connection.ready(Elsewhere(name))
+        assert connection.agent_info(where)["version"] == ""
+        assert connection.call(where, "Hello/greet", ["you"]) == "Hello you"
+    finally:
+        served.end()
+
+
+@pytest.mark.parametrize(
+    "code, said",
+    [
+        ("raise RuntimeError('the database password is missing')", "the database password"),
+        ("def broken(:\n    pass", "SyntaxError"),
+        ("import a_module_nobody_installed", "No module named 'a_module_nobody_installed'"),
+    ],
+    ids=["raises", "syntax", "import"],
+)
+def test_the_program_ends_with_the_error_of_its_file(tmp_path, code, said):
+    # what fails while the file is loaded is the file's own, and shown as such
+    (tmp_path / "adapter.py").write_text(code + "\n")
+    run = program("-d", "test", cwd=tmp_path)
+    assert run.wait() == 1
+    assert said in run.log
+    assert "Could not find" not in run.log
 
 
 def test_the_program_tells_its_version(tmp_path):

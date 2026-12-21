@@ -119,14 +119,13 @@ async def test_a_method_that_listens_is_the_same_function_each_time(client, sens
     assert client.get_subscriptions() == []
 
 
-async def test_a_declaration_that_fails_is_no_subscription_an_agent_holds(client, sensor):
-    # as vrpc-js does: it stays what the client wants, and is not confirmed
+async def test_a_declaration_that_fails_leaves_no_subscription(client, sensor):
+    # CL-6: the agent keeps nothing of it (EV-7), and neither does the client
+    heard = Heard()
     with pytest.raises(vrpc.RemoteError, match="no sensor"):
-        await sensor.on_broken(Heard())
-    held = client.get_subscriptions()
-    assert [(it["functionName"], it["confirmed"]) for it in held] == [("on_broken", False)]
-    assert await client.unsubscribe(held[0]["id"]) is True
+        await sensor.on_broken(heard)
     assert client.get_subscriptions() == []
+    assert await client.unsubscribe(heard) is False
 
 
 async def test_a_function_that_returns_a_registration_takes_listeners(

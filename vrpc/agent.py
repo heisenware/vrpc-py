@@ -259,7 +259,7 @@ class VrpcAgent(EventEmitter):
         logger.info("Connecting to MQTT server...")
         self._runner = asyncio.ensure_future(self._run())
         # what the program registers, makes and deletes while the agent
-        # serves is served and announced as what requests make (AG-13)
+        # serves is served and announced as what requests make (AG-16)
         listeners = {
             kind: partial(self._handle_change, kind)
             for kind in ("register", "instanceNew", "instanceGone")
@@ -764,7 +764,7 @@ class VrpcAgent(EventEmitter):
     async def _serve_changes(self):
         """
         Subscribes the topics of what is new and unsubscribes those of what
-        is gone (INST-5, INST-6, AG-13), and notes the classes whose class
+        is gone (INST-5, INST-6, AG-16), and notes the classes whose class
         info says something else now: it is due once requests can arrive.
         """
         if not self._client or not self._is_announced:

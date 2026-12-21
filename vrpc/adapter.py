@@ -462,7 +462,7 @@ class VrpcAdapter:
     def _registered(cls, class_name, previous):
         """
         A class is offered. One that was offered before may offer less now:
-        who subscribed to what it no longer offers is told (AG-13, EV-18).
+        who subscribed to what it no longer offers is told (AG-16, EV-18).
         """
         if previous:
             entry = cls._function_registry[class_name]
@@ -912,7 +912,7 @@ class VrpcAdapter:
 
     @classmethod
     def _functions_of(cls, instance_name):
-        """What an instance offers: what its class publishes now (AG-13)"""
+        """What an instance offers: what its class publishes now (AG-16)"""
         class_name = cls._instances[instance_name]["class_name"]
         entry = cls._function_registry.get(class_name)
         return entry["member_functions"] if entry else []

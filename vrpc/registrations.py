@@ -147,6 +147,15 @@ def release_twin_of(function):
     return None
 
 
+def key_function(function):
+    """
+    The function a registration is kept under: add_listener is another name
+    of on, as addListener is in Node.js, and a client gives both one
+    subscription id
+    """
+    return "on" if function in ("add_listener", "addListener") else function
+
+
 def owns_topic(sender, subscription_id):
     """
     Whether a subscription id names a topic of its sender: __e__<sender>/
@@ -342,7 +351,7 @@ class Registrations:
             handlers = [once(subscription_id) for subscription_id in ids]
             return self._sanitize(call(*unwrap(handlers)), target, handlers), []
 
-        key = f"{function}\u0000{canonical(key_args)}"
+        key = f"{key_function(function)}\u0000{canonical(key_args)}"
         # Protocol 4: an id names one registration per context. Another one
         # under the same id is a client's mistake, never a replacement (EV-6).
         if version >= ID_VERSION:
@@ -472,7 +481,9 @@ class Registrations:
         """
         wanted = canonical(list(args) if isinstance(args, (list, tuple)) else [args])
         for entry in list(self._contexts.get(context, {}).values()):
-            if entry.function == function and canonical(entry.args) == wanted:
+            if key_function(entry.function) != key_function(function):
+                continue
+            if canonical(entry.args) == wanted:
                 self._ended(entry, {"reason": "ended", "by": by})
                 return True
         return False
@@ -681,7 +692,9 @@ class Registrations:
         remover names none (EV-16)
         """
         twins = twins_of(function)
-        named = {f"{twin}\u0000{canonical(key_args)}" for twin in twins or []}
+        named = {
+            f"{key_function(twin)}\u0000{canonical(key_args)}" for twin in twins or []
+        }
         for subscription_id in ids:
             held = [
                 subscription

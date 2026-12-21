@@ -278,7 +278,7 @@ def test_other_code_under_the_name_of_a_class_with_instances_is_refused():
 
 
 def test_an_instance_offers_what_its_class_offers_now(sent):
-    # AG-13
+    # AG-16
     VrpcAdapter.register(Lamp)
     VrpcAdapter.create("Lamp", "lamp")
     assert request("lamp", "write", False)["r"] is None

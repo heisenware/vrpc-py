@@ -1,6 +1,7 @@
 """How a client finds its broker, names itself and leaves (protocol, section 8)"""
 
 import asyncio
+from contextlib import suppress
 import platform
 import re
 
@@ -415,12 +416,107 @@ async def test_the_goodbye_of_a_client_is_not_retained(start_client, connect):
     assert late.on(topic) == []
 
 
-async def test_end_is_emitted(start_client):
+# --- what a client tells of its connection ---
+
+
+def listen(client):
+    """Every event of the connection, in the order it is told"""
+    seen = []
+    for name in ("connect", "offline", "close", "reconnect", "end"):
+
+        def tell(*args, name=name):
+            assert args == (), f"'{name}' carries no argument"
+            seen.append(name)
+
+        client.on(name, tell)
+    return seen
+
+
+async def test_a_connection_that_is_lost_is_told(start_client, start_fake_broker):
+    broker = start_fake_broker()
+    client = await start_client(broker)
+    client.on("error", lambda error: None)
+    seen = listen(client)
+    broker.drop()
+    await eventually(lambda: "connect" in seen, "it to be back", 8)
+    assert seen == ["offline", "close", "reconnect", "connect"]
+
+
+async def test_every_attempt_that_fails_is_told_with_a_close(start_fake_broker):
+    broker = start_fake_broker(code=5)
+    client = VrpcClient(domain="test", broker=broker.url, timeout=1)
+    client.on("error", lambda error: None)
+    seen = listen(client)
+    connecting = asyncio.ensure_future(client.connect(keep_trying=True))
+    try:
+        await eventually(lambda: seen.count("close") >= 2, "two attempts", 8)
+        assert "connect" not in seen
+        assert "end" not in seen
+    finally:
+        with suppress(TimeoutError):
+            await connecting
+        await client.end()
+
+
+async def test_the_end_is_told_once_after_the_connection_closed(start_client):
     client = await start_client()
-    ended = []
-    client.on("end", lambda: ended.append(True))
+    seen = listen(client)
+    client.on("agent", lambda info: None)
     await client.end()
-    assert ended == [True]
+    assert seen == ["close", "end"]
+    await asyncio.sleep(0.3)
+    assert seen == ["close", "end"]
+    # nobody listens any more
+    assert client.event_names() == set()
+    # ended twice is ended once
+    await client.end()
+    assert seen == ["close", "end"]
+
+
+async def test_a_client_that_never_got_through_ends_without_a_close(start_fake_broker):
+    # it has no connection to close
+    broker = start_fake_broker(code=5)
+    client = VrpcClient(domain="test", broker=broker.url, timeout=1)
+    client.on("error", lambda error: None)
+    connecting = asyncio.ensure_future(client.connect(keep_trying=True))
+    await eventually(lambda: len(broker.connections) >= 1, "an attempt")
+    seen = listen(client)
+    await client.end()
+    assert seen == ["end"]
+    await asyncio.sleep(1.5)
+    assert seen == ["end"]
+    with suppress(TimeoutError, ConnectionError):
+        await connecting
+
+
+async def test_a_client_listens_to_its_own_errors_once(start_client):
+    # however often it connects
+    client = await start_client()
+    listeners = len(client.listeners("error"))
+    assert listeners == 1
+    for token in ("one", "two", "three"):
+        await client.reconnect_with_token(token)
+    assert len(client.listeners("error")) == listeners
+    assert client.get_available_agents() is not None and client._is_connected
+
+
+async def test_an_error_nobody_listens_to_any_more_harms_nobody(start_fake_broker):
+    # the listener of the client's user was there when it connected, and went
+    broker = start_fake_broker()
+    client = VrpcClient(domain="test", broker=broker.url, timeout=3)
+
+    def listener(error):
+        pass
+
+    client.on("error", listener)
+    try:
+        await client.connect()
+        client.remove_listener("error", listener)
+        broker.drop()
+        await eventually(lambda: len(broker.connections) == 2, "it to connect again", 8)
+        await eventually(lambda: client._inbox_ready, "it to be back", 8)
+    finally:
+        await client.end()
 
 
 async def test_a_client_that_never_connected_can_be_ended():

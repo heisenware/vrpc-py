@@ -166,17 +166,24 @@ async def test_an_isolated_instance_is_not_told(start_client, agent, connection)
     assert hidden not in told
 
 
-async def test_an_agent_that_unregistered_is_known_to_who_heard_of_it(
+async def test_an_agent_that_unregistered_is_forgotten_by_who_heard_of_it(
     start_client, start_agent, connection
 ):
-    # AG-5: it cleared what the broker retained of it. As vrpc-js does: who
-    # heard of it knows it as offline, who connects later never learns of it
+    # AG-5, CL-13: it cleared what the broker retained of it, which reaches
+    # every client that is connected. Who connects later never learns of it:
+    # both see the same
     agent = start_agent()
     client = await start_client(knows=agent)
+    statuses, gone = [], []
+    client.on("agent", lambda info: info["agent"] == agent.name and statuses.append(info["status"]))
+    client.on("agentGone", gone.append)
     await in_thread(connection.call, agent, "Program/end", [True])
-    await eventually(lambda: agent.name not in client.get_available_agents(), "it", 3)
-    await asyncio.sleep(0.3)
-    assert agent.name in client.get_available_agents(must_be_online=False)
+    await eventually(lambda: gone, "the agent to be gone", 5)
+    # it said offline before it took its info back
+    assert statuses == ["offline"]
+    assert gone == [{"domain": "test", "agent": agent.name}]
+    assert agent.name not in client.get_system_information()
+    assert agent.name not in client.get_available_agents(must_be_online=False)
     later = await start_client()
     assert agent.name not in later.get_available_agents(must_be_online=False)
 

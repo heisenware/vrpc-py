@@ -169,11 +169,11 @@ async def test_add_listener_subscribes_as_on_does(client):
     assert [(it["functionName"], it["event"]) for it in held] == [("add_listener", "changed")]
     await emitter.trigger("changed", 1)
     assert await heard.times(1) == [[1]]
-    # As vrpc-js does: for the client the same handler through on is the
-    # same subscription, and an agent holds an id for one function only
-    with pytest.raises(vrpc.RemoteError, match="Subscription id already held here"):
-        await emitter.on("changed", heard)
+    # the same handler through on is the same subscription, to the client
+    # and to the agent (section 12.2)
+    assert await emitter.on("changed", heard) is True
     assert len(client.get_subscriptions()) == 1
+    assert await emitter.count("changed") == 1
     assert await emitter.remove_listener("changed", heard) is True
     assert await emitter.count("changed") == 0
 

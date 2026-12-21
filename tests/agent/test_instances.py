@@ -266,7 +266,7 @@ def test_an_instance_the_program_deletes_is_gone(agent, connection):
 def test_a_class_the_program_registers_while_it_serves_is_offered(
     start_agent, connect
 ):
-    # AG-13
+    # AG-16
     agent = start_agent()
     watcher = connect()
     watcher.subscribe(f"{agent.topic}/Late/__classInfoConcise__")
