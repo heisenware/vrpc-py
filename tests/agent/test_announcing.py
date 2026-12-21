@@ -241,14 +241,19 @@ def test_an_agent_that_unregisters_clears_what_it_announced(start_agent, connect
         watcher.class_info(agent, "Calc", concise=concise)
     watcher.call(agent, "Program/end", [True])
     topics = [f"{agent.topic}/__agentInfo__"]
-    topics += [f"{agent.topic}/Calc/{level}" for level in ("__classInfo__", "__classInfoConcise__")]
+    topics += [
+        f"{agent.topic}/Calc/{level}"
+        for level in ("__classInfo__", "__classInfoConcise__")
+    ]
     for topic in topics:
         until(lambda: watcher.on(topic)[-1]["text"] == "", f"{topic} to be cleared", 3)
     # nothing is retained for those who come later
     late = connect()
     late.subscribe(f"{agent.topic}/#")
     late.call(start_agent(), "Calc/version")
-    assert [m["topic"] for m in late.received if m["topic"].startswith(agent.topic)] == []
+    assert [
+        m["topic"] for m in late.received if m["topic"].startswith(agent.topic)
+    ] == []
 
 
 def test_nothing_is_announced_before_the_request_topics_are_subscribed(

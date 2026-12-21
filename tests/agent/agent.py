@@ -624,7 +624,10 @@ if __name__ == "__main__":
     if "TEST_DISPOSE_TIMEOUT" in os.environ:
         VrpcAdapter.dispose_timeout = float(os.environ["TEST_DISPOSE_TIMEOUT"])
     if "TEST_LOG" in os.environ:
-        logging.basicConfig(level=os.environ["TEST_LOG"], format="%(relativeCreated)d %(name)s %(message)s")
+        logging.basicConfig(
+            level=os.environ["TEST_LOG"],
+            format="%(relativeCreated)d %(name)s %(message)s",
+        )
     Program.agent = VrpcAgent.from_commandline()
     if "TEST_PRESENCE_WINDOW" in os.environ:
         Program.agent.presence_window = float(os.environ["TEST_PRESENCE_WINDOW"])

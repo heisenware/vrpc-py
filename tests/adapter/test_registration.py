@@ -251,7 +251,12 @@ def test_the_program_is_told_what_it_creates_and_deletes():
         ("register", {"className": "Counted"}),
         (
             "create",
-            {"className": "Counted", "instance": "mine", "isIsolated": False, "args": [4]},
+            {
+                "className": "Counted",
+                "instance": "mine",
+                "isIsolated": False,
+                "args": [4],
+            },
         ),
         ("instanceNew", instance),
         ("instanceGone", instance),
@@ -303,7 +308,12 @@ def test_an_instance_a_listener_of_create_deletes_is_told_of_no_further():
     VrpcAdapter.register(Counted)
     told = told_of()
     VrpcAdapter.once("create", lambda data: VrpcAdapter.delete(data["instance"]))
-    request = {"c": "Counted", "f": "__createShared__", "a": ["refused"], "s": "test/me/s"}
+    request = {
+        "c": "Counted",
+        "f": "__createShared__",
+        "a": ["refused"],
+        "s": "test/me/s",
+    }
     VrpcAdapter._call(request)
     assert request["r"] == "refused"
     assert [event for event, _ in told] == ["create"]
@@ -545,7 +555,10 @@ def test_what_is_declared_free_of_side_effects_is_named_at_once():
     VrpcAdapter.register(
         Part, include=["@nosideeffects"], meta={"unit": {"nosideeffects": True}}
     )
-    assert published("Part")[:2] == (["read"], ["unit", "__callAll__", "__callMatching__"])
+    assert published("Part")[:2] == (
+        ["read"],
+        ["unit", "__callAll__", "__callMatching__"],
+    )
 
 
 @pytest.mark.parametrize(

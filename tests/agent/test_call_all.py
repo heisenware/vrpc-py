@@ -4,6 +4,7 @@ selection names (protocol, section 11)
 """
 
 import json
+
 import pytest
 
 from tests.harness import RemoteError
@@ -12,7 +13,6 @@ from tests.harness import RemoteError
 def compact(value):
     """A value as an error message quotes it, as JSON.stringify writes it"""
     return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
-
 
 
 def of(results, names):
@@ -71,7 +71,9 @@ def test_listeners_are_removed_from_every_instance_at_once(agent, connection):
     names = [connection.create(agent, "Signal") for _ in range(2)]
     subscription = connection.subscription("all")
     connection.call(agent, "Signal/__callAll__", ["on", "changed", subscription])
-    results = connection.call(agent, "Signal/__callAll__", ["off", "changed", subscription])
+    results = connection.call(
+        agent, "Signal/__callAll__", ["off", "changed", subscription]
+    )
     assert all({"id": name, "val": True} in results for name in names)
     for name in names:
         connection.call(agent, f"Signal/{name}/trigger", ["changed", 7])
@@ -101,7 +103,9 @@ def test_an_instance_that_fails_reports_its_error_the_others_their_results(
 ):
     small = connection.create(agent, "Picky", 1)
     big = connection.create(agent, "Picky", 100)
-    results = of(connection.call(agent, "Picky/__callAll__", ["fits", 10]), [small, big])
+    results = of(
+        connection.call(agent, "Picky/__callAll__", ["fits", 10]), [small, big]
+    )
     assert results[small]["val"] is True
     assert error(results[small]) is None
     assert error(results[big]) == "does not fit"
@@ -178,7 +182,9 @@ def plant(broker):
 
 
 def selected(connection, agent, selection, function="value", *args):
-    results = connection.call(agent, "Calc/__callMatching__", [selection, function, *args])
+    results = connection.call(
+        agent, "Calc/__callMatching__", [selection, function, *args]
+    )
     return sorted(entry["id"] for entry in results)
 
 
@@ -243,11 +249,12 @@ def test_isolated_instances_are_never_selected(plant, connection):
 
 
 @pytest.mark.parametrize(
-    "selection", ["", [], ["line-1", ""], ["line-1", 5], 5, None, {"a": 1}, True], ids=repr
+    "selection",
+    ["", [], ["line-1", ""], ["line-1", 5], 5, None, {"a": 1}, True],
+    ids=repr,
 )
 def test_what_is_no_selection_is_an_error(plant, connection, selection):
     # ALL-4
-    import json
 
     with pytest.raises(RemoteError) as failure:
         connection.call(plant, "Calc/__callMatching__", [selection, "value"])
@@ -264,7 +271,9 @@ def test_a_function_the_class_does_not_list_fails_the_selected_call_as_well(
         connection.call(plant, "Calc/__callMatching__", ["*", function])
 
 
-def test_a_callback_of_a_selected_call_carries_its_instance_first(start_agent, connection):
+def test_a_callback_of_a_selected_call_carries_its_instance_first(
+    start_agent, connection
+):
     # ALL-3
     agent = start_agent()
     for name in ("a-1", "a-2", "b-1"):
@@ -279,7 +288,9 @@ def test_selected_instances_are_subscribed_at_once(start_agent, connection):
     for number, name in enumerate(("a-1", "a-2", "b-1")):
         connection.create(agent, "Sensor", number, name=name)
     subscription = connection.subscription()
-    connection.call(agent, "Sensor/__callMatching__", ["a-*", "on_reading", subscription])
+    connection.call(
+        agent, "Sensor/__callMatching__", ["a-*", "on_reading", subscription]
+    )
     for name in ("a-1", "a-2", "b-1"):
         connection.call(agent, f"Sensor/{name}/read", [9])
     connection.settle(agent)

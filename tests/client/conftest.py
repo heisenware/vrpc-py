@@ -27,7 +27,10 @@ class Scripted:
         self.topic = f"{connection.domain}/{self.name}"
         self.v = v
         self._connection = connection
-        self._functions = (list(functions), list(functions if statics is None else statics))
+        self._functions = (
+            list(functions),
+            list(functions if statics is None else statics),
+        )
         self._retained = [
             f"{self.topic}/__agentInfo__",
             f"{self.topic}/Thing/__classInfoConcise__",

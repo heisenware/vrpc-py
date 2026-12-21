@@ -74,7 +74,9 @@ async def test_vrpc_on_takes_a_function_the_class_lists(signal):
         await signal.vrpc_on("doesNotExist", Heard())
 
 
-async def test_a_proxy_waits_for_the_connection_to_come_back(start_client, start_fake_broker):
+async def test_a_proxy_waits_for_the_connection_to_come_back(
+    start_client, start_fake_broker
+):
     # as vrpc-js does: a request sent before the inbox stands is never answered
     broker = start_fake_broker()
     client = await start_client(broker, timeout=5)
@@ -88,10 +90,14 @@ async def test_a_proxy_waits_for_the_connection_to_come_back(start_client, start
     working = asyncio.ensure_future(thing.work(1))
     await asyncio.sleep(0.3)
     assert broker.on("test/somebody/Thing/thing-1/work") == []
-    await eventually(lambda: broker.on("test/somebody/Thing/thing-1/work"), "the request", 5)
+    await eventually(
+        lambda: broker.on("test/somebody/Thing/thing-1/work"), "the request", 5
+    )
     # after the client subscribed its own topics again
     request = broker.on("test/somebody/Thing/thing-1/work")[0]
-    inbox = [p for p in broker.all("subscribe") if client.get_connection_id() in p["topics"]]
+    inbox = [
+        p for p in broker.all("subscribe") if client.get_connection_id() in p["topics"]
+    ]
     assert len(inbox) == 2 and inbox[1]["at"] < request["at"]
     working.cancel()
 
@@ -166,7 +172,9 @@ async def test_add_listener_subscribes_as_on_does(client):
     heard = Heard()
     await emitter.add_listener("changed", heard)
     held = client.get_subscriptions()
-    assert [(it["functionName"], it["event"]) for it in held] == [("add_listener", "changed")]
+    assert [(it["functionName"], it["event"]) for it in held] == [
+        ("add_listener", "changed")
+    ]
     await emitter.trigger("changed", 1)
     assert await heard.times(1) == [[1]]
     # the same handler through on is the same subscription, to the client
@@ -202,7 +210,9 @@ async def test_events_are_emitted_where_a_contract_says(client, signal):
     await signal.on("changed", {"emitter": emitter, "event": "it"})
     assert len(client.get_subscriptions()) == 1
     assert client.get_subscriptions(callback=contract) == client.get_subscriptions()
-    assert client.get_subscriptions(callback={"emitter": emitter, "event": "other"}) == []
+    assert (
+        client.get_subscriptions(callback={"emitter": emitter, "event": "other"}) == []
+    )
     client.set_subscriber_label(contract, "the panel")
     assert await client.unsubscribe(contract) is True
     assert client.get_subscriptions() == []
@@ -222,7 +232,9 @@ async def test_a_contract_is_taken_back_with_a_remover(client, signal):
 # --- what takes handlers back ---
 
 
-async def test_what_undoes_a_monitor_takes_its_handler_back(start_client, start_scripted):
+async def test_what_undoes_a_monitor_takes_its_handler_back(
+    start_client, start_scripted
+):
     functions = ("monitor_level", "unmonitor_level", "remove_item")
     scripted = start_scripted(functions=functions, instances=["thing-1"])
     client = await start_client(knows=scripted)
@@ -263,7 +275,9 @@ async def test_taking_all_listeners_back_needs_an_event(client):
     heard, other = Heard(), Heard()
     await emitter.on("changed", heard)
     await emitter.on("moved", other)
-    with pytest.raises(ValueError, match="VRPC does not support removing all listeners"):
+    with pytest.raises(
+        ValueError, match="VRPC does not support removing all listeners"
+    ):
         await emitter.remove_all_listeners()
     assert await emitter.remove_all_listeners("changed") is True
     assert [it["event"] for it in client.get_subscriptions()] == ["moved"]
@@ -331,7 +345,9 @@ async def test_a_subscription_is_withdrawn_at_an_instance_only_where_it_is_held(
     assert client.get_subscriptions() == []
 
 
-async def test_a_subscription_of_selected_instances_tells_which(start_client, start_agent):
+async def test_a_subscription_of_selected_instances_tells_which(
+    start_client, start_agent
+):
     agent = start_agent()
     client = await start_client(knows=agent, agent=agent.name)
     for name in ("line-1", "line-2", "press-1"):
@@ -357,7 +373,9 @@ async def test_a_selection_of_everything_is_no_selection(start_client, start_scr
     client = await start_client(knows=scripted)
     for selection in ("*", ["line-*", "*"]):
         calling = asyncio.ensure_future(
-            client.call_all("Thing", "work", [1], agent=scripted.name, instances=selection)
+            client.call_all(
+                "Thing", "work", [1], agent=scripted.name, instances=selection
+            )
         )
         count = len(scripted.requests("__static__/__callAll__")) + 1
         request = await scripted.request("__static__/__callAll__", count)
@@ -368,7 +386,9 @@ async def test_a_selection_of_everything_is_no_selection(start_client, start_scr
     assert scripted.requests("__static__/__callMatching__") == []
 
 
-async def test_a_selection_names_the_function_that_is_meant(start_client, start_scripted):
+async def test_a_selection_names_the_function_that_is_meant(
+    start_client, start_scripted
+):
     scripted = start_scripted(
         instances=["a"], statics=("work", "__callAll__", "__callMatching__")
     )
@@ -378,7 +398,11 @@ async def test_a_selection_names_the_function_that_is_meant(start_client, start_
         client.call_all("Thing", "work", [1], agent=scripted.name, instances="a*")
     )
     request = await scripted.request("__static__/__callMatching__")
-    assert (request["c"], request["f"], request["a"]) == ("Thing", "work", ["a*", "work", 1])
+    assert (request["c"], request["f"], request["a"]) == (
+        "Thing",
+        "work",
+        ["a*", "work", 1],
+    )
     scripted.answer(request, r=[{"id": "a"}])
     # as the agent sent it
     assert await calling == [{"id": "a"}]
@@ -440,11 +464,15 @@ async def test_arguments_are_a_list_and_a_name_is_a_text(client):
             await client.delete(name)
 
 
-async def test_a_number_json_does_not_know_is_sent_as_null(start_client, start_scripted):
+async def test_a_number_json_does_not_know_is_sent_as_null(
+    start_client, start_scripted
+):
     scripted = start_scripted()
     client = await start_client(knows=scripted)
     calling = asyncio.ensure_future(
-        client.call_static("Thing", "work", [float("nan"), [float("inf")]], agent=scripted.name)
+        client.call_static(
+            "Thing", "work", [float("nan"), [float("inf")]], agent=scripted.name
+        )
     )
     request = await scripted.request()
     assert request["a"] == [None, [None]]
@@ -482,7 +510,9 @@ async def test_a_client_that_only_observes_listens_to_an_event_emitter(
 # --- ending and coming back ---
 
 
-async def test_a_client_that_ended_has_no_subscriptions_and_no_listeners(client, signal):
+async def test_a_client_that_ended_has_no_subscriptions_and_no_listeners(
+    client, signal
+):
     heard, told = Heard(), []
     await signal.on("changed", heard)
     client.on("agent", told.append)
@@ -512,7 +542,9 @@ async def test_a_client_comes_back_with_another_token_without_a_word(
     assert broker.on(presence)[0]["json"]["status"] == "offline"
 
 
-async def test_what_a_client_logs_in_with_can_be_taken_away(start_client, start_fake_broker):
+async def test_what_a_client_logs_in_with_can_be_taken_away(
+    start_client, start_fake_broker
+):
     broker = start_fake_broker()
     client = await start_client(broker, username="anna", password="old")
     client.update_credentials(username=None, password=None)
@@ -524,7 +556,9 @@ async def test_what_a_client_logs_in_with_can_be_taken_away(start_client, start_
 
 
 async def test_every_failure_to_reach_the_broker_is_told():
-    client = VrpcClient(domain="test", broker=f"mqtt://127.0.0.1:{free_port()}", timeout=2.5)
+    client = VrpcClient(
+        domain="test", broker=f"mqtt://127.0.0.1:{free_port()}", timeout=2.5
+    )
     errors = []
     client.on("error", errors.append)
     with pytest.raises(TimeoutError) as failure:
@@ -544,7 +578,9 @@ async def test_connect_is_told_when_the_broker_took_the_client(start_fake_broker
     assert not connecting.done()
     # one after the other, the client's own topics last
     for count in (1, 2, 3):
-        await eventually(lambda: len(broker.all("subscribe")) == count, "a subscription")
+        await eventually(
+            lambda: len(broker.all("subscribe")) == count, "a subscription"
+        )
         assert not connecting.done()
         broker.grant()
     await asyncio.wait_for(connecting, 3)
@@ -603,16 +639,25 @@ async def test_a_client_reaches_its_broker_with_tls_and_checks_nobody_unless_tol
     assert await greeted(client, hello) == "Hello you"
 
 
-async def test_a_client_that_verifies_its_broker_trusts_what_it_was_given(secured, hello):
-    strict = VrpcClient(domain="test", broker=secured.tls_url, verify_broker=True, timeout=2)
+async def test_a_client_that_verifies_its_broker_trusts_what_it_was_given(
+    secured, hello
+):
+    strict = VrpcClient(
+        domain="test", broker=secured.tls_url, verify_broker=True, timeout=2
+    )
     with pytest.raises(TimeoutError) as failure:
         await strict.connect()
     assert "CERTIFICATE_VERIFY_FAILED" in str(failure.value.__cause__)
-    trusting = VrpcClient(domain="test", broker=secured.tls_url, ca_file=secured.certificate)
+    trusting = VrpcClient(
+        domain="test", broker=secured.tls_url, ca_file=secured.certificate
+    )
     assert await greeted(trusting, hello) == "Hello you"
     # a certificate is good for the name it is made out for
     elsewhere = VrpcClient(
-        domain="test", broker=secured.tls_url_by_address, ca_file=secured.certificate, timeout=2
+        domain="test",
+        broker=secured.tls_url_by_address,
+        ca_file=secured.certificate,
+        timeout=2,
     )
     with pytest.raises(TimeoutError):
         await elsewhere.connect()
@@ -625,4 +670,9 @@ async def test_a_client_reaches_its_broker_through_websockets(secured, hello):
 
 def test_remote_errors_are_part_of_the_package():
     assert issubclass(vrpc.RemoteError, RuntimeError)
-    assert set(vrpc.__all__) >= {"VrpcAdapter", "VrpcAgent", "VrpcClient", "RemoteError"}
+    assert set(vrpc.__all__) >= {
+        "VrpcAdapter",
+        "VrpcAgent",
+        "VrpcClient",
+        "RemoteError",
+    }

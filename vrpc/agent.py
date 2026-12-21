@@ -595,7 +595,9 @@ class VrpcAgent(EventEmitter):
         topic = message.topic.value
         logger.debug(f"Agent received message on topic: {topic}")
         try:
-            if await self._sweep_class_info(topic, message.payload, bool(message.retain)):
+            if await self._sweep_class_info(
+                topic, message.payload, bool(message.retain)
+            ):
                 return
             try:
                 payload = json.loads(message.payload)
@@ -621,9 +623,7 @@ class VrpcAgent(EventEmitter):
         except aiomqtt.MqttError:
             raise
         except Exception as e:
-            logger.error(
-                f"Problem while handling incoming message: {e}", exc_info=True
-            )
+            logger.error(f"Problem while handling incoming message: {e}", exc_info=True)
 
     async def _sweep_class_info(self, topic, data, is_retained):
         """
@@ -638,7 +638,10 @@ class VrpcAgent(EventEmitter):
         if not topic.startswith(prefix):
             return False
         tokens = topic[len(prefix) :].split("/")
-        if len(tokens) != 2 or tokens[1] not in ("__classInfoConcise__", "__classInfo__"):
+        if len(tokens) != 2 or tokens[1] not in (
+            "__classInfoConcise__",
+            "__classInfo__",
+        ):
             return False
         class_name = tokens[0]
         if not is_retained or not data or class_name in VrpcAdapter._function_registry:
@@ -806,9 +809,13 @@ class VrpcAgent(EventEmitter):
                 if held - topics:
                     await self._unsubscribe(sorted(held - topics))
             elif kind == "instanceNew":
-                await self._subscribe([self._instance_topic(class_name, data["instance"])])
+                await self._subscribe(
+                    [self._instance_topic(class_name, data["instance"])]
+                )
             else:
-                await self._unsubscribe([self._instance_topic(class_name, data["instance"])])
+                await self._unsubscribe(
+                    [self._instance_topic(class_name, data["instance"])]
+                )
             if not data.get("isIsolated") and class_name not in self._due:
                 self._due.append(class_name)
 
@@ -896,7 +903,9 @@ class VrpcAgent(EventEmitter):
 
     def _generate_topics(self):
         """The topics of all requests the agent takes (AG-2)."""
-        topics = [f"{self.base_topic}/+/__static__/{function}" for function in _UNLISTED]
+        topics = [
+            f"{self.base_topic}/+/__static__/{function}" for function in _UNLISTED
+        ]
         self._static_topics = {}
         for class_name in VrpcAdapter.get_available_classes():
             self._static_topics[class_name] = self._topics_of(class_name)
@@ -935,7 +944,10 @@ class VrpcAgent(EventEmitter):
         }
         full = {**concise, "meta": VrpcAdapter.get_meta_data(class_name)}
         full["v"] = full.pop("v")
-        for level, payload in (("__classInfo__", full), ("__classInfoConcise__", concise)):
+        for level, payload in (
+            ("__classInfo__", full),
+            ("__classInfoConcise__", concise),
+        ):
             try:
                 payload = _json.dumps(payload)
             except (TypeError, ValueError) as error:
@@ -943,7 +955,10 @@ class VrpcAgent(EventEmitter):
                 logger.error(f"Problem during publishing class info: {error}")
                 continue
             await self._client.publish(
-                f"{self.base_topic}/{class_name}/{level}", payload, qos=self.qos, retain=True
+                f"{self.base_topic}/{class_name}/{level}",
+                payload,
+                qos=self.qos,
+                retain=True,
             )
 
     def _create_agent_info_payload(self, status: str) -> str:

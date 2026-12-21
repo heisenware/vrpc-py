@@ -98,7 +98,9 @@ async def test_a_subscription_an_earlier_answer_confirmed_survives_a_declaration
     again = await scripted.request("thing-1/on", count=3)
     assert again["a"] == first["a"]
     scripted.answer(again, r=True)
-    await eventually(lambda: client.get_subscriptions()[0]["confirmed"], "it to be held")
+    await eventually(
+        lambda: client.get_subscriptions()[0]["confirmed"], "it to be held"
+    )
     assert len(client.get_subscriptions()) == 1
 
 
@@ -121,7 +123,9 @@ async def test_a_declaration_without_an_answer_stays_and_is_declared_again(thing
     again = await scripted.request("thing-1/on", count=2)
     assert again["a"] == request["a"]
     scripted.answer(again, r=True)
-    await eventually(lambda: client.get_subscriptions(heard)[0]["confirmed"], "it to be held")
+    await eventually(
+        lambda: client.get_subscriptions(heard)[0]["confirmed"], "it to be held"
+    )
     assert len(client.get_subscriptions(heard)) == 1
 
 
@@ -175,14 +179,18 @@ async def test_a_declaration_that_waited_in_vain_for_its_inbox_leaves_no_subscri
         "test/edge/Thing/__classInfoConcise__",
         {"className": "Thing", "instances": ["thing-1"], **functions},
     )
-    await eventually(lambda: "Thing" in client.get_available_classes("edge"), "the class")
+    await eventually(
+        lambda: "Thing" in client.get_available_classes("edge"), "the class"
+    )
     proxy = await client.get_instance("thing-1")
     broker.is_patient = True
     broker.drop()
     await eventually(lambda: len(broker.connections) == 2, "it to connect again", 8)
     await eventually(lambda: client._is_connected, "the broker to take it")
     heard = Heard()
-    with pytest.raises(TimeoutError, match=r'"thing-1::on\(\)" on agent "edge" timed out'):
+    with pytest.raises(
+        TimeoutError, match=r'"thing-1::on\(\)" on agent "edge" timed out'
+    ):
         await proxy.on("drift", heard)
     assert client.get_subscriptions(heard) == []
     assert broker.on("test/edge/Thing/thing-1/on") == []

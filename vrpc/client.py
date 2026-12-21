@@ -664,7 +664,11 @@ class VrpcClient(EventEmitter):
 
     def _presence(self, status):
         return json.dumps(
-            {"status": status, "clientId": self.vrpc_client_id, "v": VRPC_PROTOCOL_VERSION}
+            {
+                "status": status,
+                "clientId": self.vrpc_client_id,
+                "v": VRPC_PROTOCOL_VERSION,
+            }
         )
 
     async def _handle_connect(self, client):
@@ -746,7 +750,9 @@ class VrpcClient(EventEmitter):
         :param agent: only those this agent owes
         :param only_second: only the results of promises, the second answers
         """
-        books = (self._promises,) if only_second else (self._pending_calls, self._promises)
+        books = (
+            (self._promises,) if only_second else (self._pending_calls, self._promises)
+        )
         for book in books:
             for key, waiting in list(book.items()):
                 if agent is not None and waiting.agent != agent:
@@ -827,7 +833,9 @@ class VrpcClient(EventEmitter):
         return proxy
 
     def _create_proxy(self, agent, class_name, instance):
-        functions = self._plain(self._class_info(agent, class_name).get("memberFunctions"))
+        functions = self._plain(
+            self._class_info(agent, class_name).get("memberFunctions")
+        )
         proxy_id = f"{self._instance}-{self._proxy_id}"
         self._proxy_id += 1
         return _Proxy(self, agent, class_name, instance, proxy_id, functions)
@@ -861,7 +869,9 @@ class VrpcClient(EventEmitter):
         ]
         if len(kept) == 1:
             return kept[0]
-        agent, class_name = await self._find_instance(instance, agent, class_name, no_wait)
+        agent, class_name = await self._find_instance(
+            instance, agent, class_name, no_wait
+        )
         return self._create_proxy(agent, class_name, instance)
 
     async def delete(
@@ -877,7 +887,9 @@ class VrpcClient(EventEmitter):
         """
         self._expect_name("delete(instance, agent, class_name, no_wait)", instance)
         self._check_connected()
-        agent, class_name = await self._find_instance(instance, agent, class_name, no_wait)
+        agent, class_name = await self._find_instance(
+            instance, agent, class_name, no_wait
+        )
         payload = self._payload(class_name, "__delete__", [instance])
         topic = f"{self.domain}/{agent}/{class_name}/__static__/__delete__"
         await self._wait_until_inbox(class_name, "__delete__", agent)
@@ -964,13 +976,17 @@ class VrpcClient(EventEmitter):
         is called back once, or again and again where the function is an
         event function.
         """
-        args = self._expect_args("call_static(class_name, function_name, args, agent)", args)
+        args = self._expect_args(
+            "call_static(class_name, function_name, args, agent)", args
+        )
         self._check_connected()
         agent = agent or self.default_agent
         if self.observes:
             await self._wait_until_class_is_online(agent, class_name)
             self._assert_observes_call(agent, class_name, function_name)
-        wrapped = await self._wrap_arguments(agent, class_name, None, None, function_name, args)
+        wrapped = await self._wrap_arguments(
+            agent, class_name, None, None, function_name, args
+        )
         if wrapped is None:
             # what the call asked for was done here
             return None
@@ -1024,7 +1040,9 @@ class VrpcClient(EventEmitter):
         special = "__callAll__"
         if selection is not None:
             await self._wait_until_class_is_online(agent, class_name)
-            statics = self._plain(self._class_info(agent, class_name).get("staticFunctions"))
+            statics = self._plain(
+                self._class_info(agent, class_name).get("staticFunctions")
+            )
             if "__callMatching__" not in statics:
                 return await self._call_selected(
                     agent, class_name, function_name, args, selection
@@ -1060,7 +1078,9 @@ class VrpcClient(EventEmitter):
 
         return await self._declaring(wrapped, send)
 
-    async def _call_all_agents(self, class_name, function_name, args, agents, selection):
+    async def _call_all_agents(
+        self, class_name, function_name, args, agents, selection
+    ):
         """
         call_all on several agents: those a list names, or every online
         agent that offers the class and whose name a pattern matches - all
@@ -1136,7 +1156,9 @@ class VrpcClient(EventEmitter):
         one: function, arguments, who subscribed (their labels), how many
         events. Needs an agent of protocol 4.
         """
-        return await self._call_protocol(class_name, instance, agent, "__registrations__", [])
+        return await self._call_protocol(
+            class_name, instance, agent, "__registrations__", []
+        )
 
     async def end_registration(
         self,
@@ -1172,9 +1194,7 @@ class VrpcClient(EventEmitter):
         if self._version(agent) < 4:
             raise RuntimeError(f'Agent "{agent}" does not speak protocol 4')
         payload = self._payload(instance or class_name, function_name, args)
-        topic = (
-            f"{self.domain}/{agent}/{class_name}/{instance or '__static__'}/{function_name}"
-        )
+        topic = f"{self.domain}/{agent}/{class_name}/{instance or '__static__'}/{function_name}"
         return await self._ask(agent, topic, payload)
 
     async def unregister_agent(self, agent: str) -> bool:
@@ -1280,7 +1300,11 @@ class VrpcClient(EventEmitter):
 
     def _has_class_online(self, agent, class_name):
         info = self._agents.get(agent)
-        return bool(info) and info.get("status") == "online" and class_name in info["classes"]
+        return (
+            bool(info)
+            and info.get("status") == "online"
+            and class_name in info["classes"]
+        )
 
     async def _wait_until_class_is_online(self, agent, class_name):
         """
@@ -1363,10 +1387,12 @@ class VrpcClient(EventEmitter):
                     return name, klass
         return None
 
-    async def _find_instance(self, instance, agent=None, class_name=None, no_wait=False):
-        found = self._find_own_isolated(instance, agent, class_name) or self._find_announced(
+    async def _find_instance(
+        self, instance, agent=None, class_name=None, no_wait=False
+    ):
+        found = self._find_own_isolated(
             instance, agent, class_name
-        )
+        ) or self._find_announced(instance, agent, class_name)
         if found:
             return found
         if no_wait:
@@ -1408,7 +1434,9 @@ class VrpcClient(EventEmitter):
         info = self._agents.get(agent)
         if not info or not info.get("status"):
             online = [
-                name for name, it in self._agents.items() if it.get("status") == "online"
+                name
+                for name, it in self._agents.items()
+                if it.get("status") == "online"
             ]
             return (
                 f'no agent "{agent}" is known in domain "{self.domain}"'
@@ -1578,7 +1606,12 @@ class VrpcClient(EventEmitter):
         self._assert_observes_call(agent, class_name, function_name)
         # (the function that is meant comes first)
         wrapped = await self._wrap_arguments(
-            agent, class_name, instance, proxy.vrpc_proxy_id, _VRPC_ON, [function_name, *args]
+            agent,
+            class_name,
+            instance,
+            proxy.vrpc_proxy_id,
+            _VRPC_ON,
+            [function_name, *args],
         )
         if wrapped is None:
             return None
@@ -1630,7 +1663,9 @@ class VrpcClient(EventEmitter):
     # --- A client that only observes ---
 
     def _assert_observes(self, agent, class_name, function_name):
-        if not _is_free_of_side_effects(self._class_info(agent, class_name), function_name):
+        if not _is_free_of_side_effects(
+            self._class_info(agent, class_name), function_name
+        ):
             raise PermissionError(
                 f'{class_name}.{function_name} on agent "{agent}" is not declared'
                 " free of side effects: this client only observes"
@@ -1775,7 +1810,8 @@ class VrpcClient(EventEmitter):
                         # protocol 4 withdraws by id and never calls the
                         # remover of the class: dealt with here
                         await self._withdraw_at(
-                            agent, [(subscription, None) for subscription in subscriptions]
+                            agent,
+                            [(subscription, None) for subscription in subscriptions],
                         )
                         return None
                     # an agent before protocol 4 knows only the call of the
@@ -1817,7 +1853,9 @@ class VrpcClient(EventEmitter):
     @staticmethod
     def _subscription_key(function_name, args, position):
         """A call of an event function, but the handler it is about"""
-        function = "on" if function_name in ("addListener", "add_listener") else function_name
+        function = (
+            "on" if function_name in ("addListener", "add_listener") else function_name
+        )
         marked = []
         for at, arg in enumerate(args):
             if at == position:
@@ -1947,7 +1985,9 @@ class VrpcClient(EventEmitter):
             of_twin = [
                 subscription
                 for subscription in of_callback
-                if self._subscription_key(subscription.function_name, [], -1).split("\u0000")[0]
+                if self._subscription_key(subscription.function_name, [], -1).split(
+                    "\u0000"
+                )[0]
                 == twin
             ]
             found = of_twin or of_callback
@@ -2006,7 +2046,9 @@ class VrpcClient(EventEmitter):
         """The subscriptions among the arguments of a call, each once"""
         found = []
         for arg in args if isinstance(args, list) else []:
-            subscription = self._subscriptions.get(arg[5:]) if _is_event_id(arg) else None
+            subscription = (
+                self._subscriptions.get(arg[5:]) if _is_event_id(arg) else None
+            )
             if subscription and subscription not in found:
                 found.append(subscription)
         return found
@@ -2068,7 +2110,9 @@ class VrpcClient(EventEmitter):
             info["instances"] = subscription.selection
         return info
 
-    def get_subscriptions(self, callback: Subscriber | None = None) -> list[Subscription]:
+    def get_subscriptions(
+        self, callback: Subscriber | None = None
+    ) -> list[Subscription]:
         """
         Lists what the client subscribed: {id, agent, className, instance,
         functionName, event, callAll, confirmed, lost} per subscription, and
@@ -2230,7 +2274,10 @@ class VrpcClient(EventEmitter):
                     "memberFunctions"
                 )
             )
-            if function_name == subscription.function_name or function_name not in listed:
+            if (
+                function_name == subscription.function_name
+                or function_name not in listed
+            ):
                 return
             if not subscription.declaration:
                 return
@@ -2291,9 +2338,13 @@ class VrpcClient(EventEmitter):
             if subscription.lost:
                 # a lost subscription is back
                 subscription.lost = False
-                self.emit("healed", subscription.id, self._subscription_info(subscription))
+                self.emit(
+                    "healed", subscription.id, self._subscription_info(subscription)
+                )
             # what was withdrawn at single instances stays withdrawn there
-            entries.extend((subscription, context) for context in subscription.withdrawn)
+            entries.extend(
+                (subscription, context) for context in subscription.withdrawn
+            )
         if entries:
             await self._send_unsubscribe(agent, entries)
 
@@ -2336,7 +2387,8 @@ class VrpcClient(EventEmitter):
                 # whatever is left on a class that is no longer offered: what
                 # was subscribed on the class itself, or on all its instances
                 is_obsolete = (
-                    subscription.agent == agent and subscription.class_name == lost_class
+                    subscription.agent == agent
+                    and subscription.class_name == lost_class
                 )
             else:
                 # Instance names are unique per agent only: one of the same
@@ -2384,7 +2436,10 @@ class VrpcClient(EventEmitter):
             return
         if len(tokens) == 3 and tokens[2] == "__agentInfo__":
             self._forget_agent(tokens[1])
-        elif len(tokens) == 4 and tokens[3] in ("__classInfo__", "__classInfoConcise__"):
+        elif len(tokens) == 4 and tokens[3] in (
+            "__classInfo__",
+            "__classInfoConcise__",
+        ):
             self._forget_class(tokens[1], tokens[2])
 
     def _handle_payload(self, topic, payload, is_retained):
@@ -2400,7 +2455,10 @@ class VrpcClient(EventEmitter):
             tokens = topic.split("/")
             if len(tokens) == 3 and tokens[2] == "__agentInfo__":
                 self._handle_agent_info(tokens[1], payload, is_retained)
-            elif len(tokens) == 4 and tokens[3] in ("__classInfo__", "__classInfoConcise__"):
+            elif len(tokens) == 4 and tokens[3] in (
+                "__classInfo__",
+                "__classInfoConcise__",
+            ):
                 self._handle_class_info(tokens[1], tokens[2], payload)
 
     def _handle_answer(self, payload):
@@ -2409,7 +2467,9 @@ class VrpcClient(EventEmitter):
         # an id may be any JSON value, not each of them can be looked up
         if not isinstance(call_id, (str, int, float)):
             return
-        waiting = self._pending_calls.pop(call_id, None) or self._promises.pop(call_id, None)
+        waiting = self._pending_calls.pop(call_id, None) or self._promises.pop(
+            call_id, None
+        )
         if waiting:
             future = waiting.future
             if future.done():
@@ -2450,7 +2510,11 @@ class VrpcClient(EventEmitter):
             end = end if isinstance(end, dict) else {}
             if not subscription.is_call_all:
                 self._drop_subscription(subscription)
-            info = {**info, "context": end.get("context"), "failed": bool(end.get("failed"))}
+            info = {
+                **info,
+                "context": end.get("context"),
+                "failed": bool(end.get("failed")),
+            }
             self.emit("ended", subscription.id, end.get("reason"), end.get("by"), info)
             return
         if payload.get("e") is not None:
@@ -2473,7 +2537,9 @@ class VrpcClient(EventEmitter):
         if not isinstance(agent, str) or not agent or any(c in agent for c in "/+#"):
             return
         if self._probe_timer is None:
-            self._probe_timer = asyncio.get_running_loop().call_later(0.1, self._show_presence)
+            self._probe_timer = asyncio.get_running_loop().call_later(
+                0.1, self._show_presence
+            )
 
     def _show_presence(self):
         self._probe_timer = None

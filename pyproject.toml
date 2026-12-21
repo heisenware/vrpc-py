@@ -50,7 +50,9 @@ test = [
     "pytest-mock",
     "paho-mqtt>=2.0",
     "jsonschema>=4.0",
-    "mypy"
+    # what CI checks types and style with: a newer one may judge otherwise
+    "mypy~=2.5.0",
+    "ruff~=0.17.8"
 ]
 
 # Serves what a file registers: vrpc-agent-py -d <domain> -a <agent> -f adapter.py
@@ -67,6 +69,15 @@ Changelog = "https://github.com/heisenware/vrpc-py/blob/master/CHANGELOG.md"
 # Tells type checkers that the package carries its own annotations (PEP 561)
 [tool.setuptools.package-data]
 vrpc = ["py.typed"]
+
+# `ruff format` lays the code out, `ruff check` looks for mistakes
+[tool.ruff]
+extend-exclude = ["tests/adapter/fixtures"]
+
+[tool.ruff.lint]
+# mistakes, not opinions: what cannot run, what is never used, and the order
+# of imports
+select = ["E4", "E7", "E9", "F", "I"]
 
 # `mypy` checks what the public functions promise
 [tool.mypy]

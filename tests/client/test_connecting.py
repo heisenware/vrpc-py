@@ -1,9 +1,9 @@
 """How a client finds its broker, names itself and leaves (protocol, section 8)"""
 
 import asyncio
-from contextlib import suppress
 import platform
 import re
+from contextlib import suppress
 
 import aiomqtt
 import pytest
@@ -106,7 +106,10 @@ def test_the_client_id_names_who_uses_the_client_not_the_connection():
     assert one.get_client_id() == f"test/{platform.node()}/operator-anna"
     assert two.get_client_id() == one.get_client_id()
     assert two.get_connection_id() != one.get_connection_id()
-    assert VrpcClient(domain="test").get_client_id() != VrpcClient(domain="test").get_client_id()
+    assert (
+        VrpcClient(domain="test").get_client_id()
+        != VrpcClient(domain="test").get_client_id()
+    )
 
 
 async def test_connect_returns_once_requests_can_be_sent(broker, agent):
@@ -330,7 +333,9 @@ async def test_the_will_of_a_client_is_not_retained(start_client, start_fake_bro
     assert broker.all("connect")[0]["will"]["retain"] is False
 
 
-async def test_a_client_subscribes_what_agents_announce(start_client, start_fake_broker):
+async def test_a_client_subscribes_what_agents_announce(
+    start_client, start_fake_broker
+):
     # CL-3
     broker = start_fake_broker()
     await start_client(broker)
@@ -363,7 +368,11 @@ async def test_a_client_subscribes_its_own_topics(start_client, start_fake_broke
     broker = start_fake_broker()
     client = await start_client(broker)
     # CL-2: answers on its own topic, events one level below, and never more
-    own = [topic for topic in broker.subscribed() if topic.startswith(client.get_connection_id())]
+    own = [
+        topic
+        for topic in broker.subscribed()
+        if topic.startswith(client.get_connection_id())
+    ]
     assert own == [client.get_connection_id(), f"{client.get_connection_id()}/+"]
     assert not [topic for topic in broker.subscribed() if topic.endswith("#")]
 
@@ -554,13 +563,15 @@ async def test_a_client_comes_back_when_its_connection_was_cut(
     await eventually(lambda: len(broker.connections) == 2, "it to connect again", 8)
     # TR-2: it subscribes afresh
     await eventually(
-        lambda: "test/+/__agentInfo__"
-        in [
-            topic
-            for packet in broker.all("subscribe")
-            if packet["connection"] == 2
-            for topic in packet["topics"]
-        ],
+        lambda: (
+            "test/+/__agentInfo__"
+            in [
+                topic
+                for packet in broker.all("subscribe")
+                if packet["connection"] == 2
+                for topic in packet["topics"]
+            ]
+        ),
         "it to subscribe afresh",
         8,
     )
@@ -584,7 +595,9 @@ async def test_a_subscription_the_broker_refuses_is_told_and_tried_again(
             "it to try again",
             5,
         )
-        again = [p for p in broker.all("subscribe") if "test/+/__agentInfo__" in p["topics"]]
+        again = [
+            p for p in broker.all("subscribe") if "test/+/__agentInfo__" in p["topics"]
+        ]
         assert again[1]["topics"] == ["test/+/__agentInfo__"]
     finally:
         await client.end()

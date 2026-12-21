@@ -52,14 +52,31 @@ def test_the_library_knows_the_version_it_is_released_as():
 def test_a_program_names_what_holds_where_the_command_line_says_nothing(monkeypatch):
     from vrpc import VrpcAgent
 
-    defaults = {"domain": "plant", "agent": "press", "version": "2", "best_effort": False}
+    defaults = {
+        "domain": "plant",
+        "agent": "press",
+        "version": "2",
+        "best_effort": False,
+    }
     monkeypatch.setattr(sys, "argv", ["program"])
     agent = VrpcAgent.from_commandline(**defaults)
-    assert (agent.domain, agent.agent, agent.version, agent.qos) == ("plant", "press", "2", 1)
+    assert (agent.domain, agent.agent, agent.version, agent.qos) == (
+        "plant",
+        "press",
+        "2",
+        1,
+    )
     assert agent.broker == "mqtts://broker.hivemq.com:8883"
-    monkeypatch.setattr(sys, "argv", ["program", "-a", "other", "--bestEffort", "-v", "3"])
+    monkeypatch.setattr(
+        sys, "argv", ["program", "-a", "other", "--bestEffort", "-v", "3"]
+    )
     agent = VrpcAgent.from_commandline(**defaults)
-    assert (agent.domain, agent.agent, agent.version, agent.qos) == ("plant", "other", "3", 0)
+    assert (agent.domain, agent.agent, agent.version, agent.qos) == (
+        "plant",
+        "other",
+        "3",
+        0,
+    )
 
 
 def test_an_option_that_does_not_exist_is_refused():

@@ -24,7 +24,8 @@ request
 - comes with a test that fails without it,
 - changes the documentation when it changes behavior,
 - adds an entry to the top section of [CHANGELOG.md](CHANGELOG.md),
-- keeps the public functions documented and annotated with their types.
+- keeps the public functions documented and annotated with their types,
+- is formatted with `ruff format`.
 
 ## Development
 

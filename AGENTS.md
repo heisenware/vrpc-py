@@ -71,6 +71,7 @@ there.
 | `pytest tests/interop` | with the client and the agent of vrpc-js |
 | `pytest tests/examples` | the Quick Start of the README runs as it is written |
 | `mypy` | the type annotations of the package |
+| `ruff format --check . && ruff check .` | the layout of the code, and mistakes a linter finds |
 
 They need Docker or mosquitto for the broker, `openssl`, and Node.js for
 `tests/interop` (its packages install themselves). `pip install -e ".[test]"`
@@ -87,9 +88,9 @@ library. `FakeBroker` shows what a peer sends to the broker itself, the
 
 ## Style
 
-- Written in the style of `black`, with lines up to 100 characters. No
-  formatter is enforced: keep to the style of the file you touch. Comments
-  say why, not what.
+- `ruff format .` lays the code out, and `ruff check .` looks for mistakes,
+  not for opinions (`pyproject.toml` names the rules). CI checks both.
+  Comments say why, not what.
 - Every public class and function has a docstring and type annotations: the
   package is typed (`vrpc/py.typed`), and `mypy` stays clean. The shapes of
   what travels are in `vrpc/types.py`, named as vrpc-js names them in its
@@ -101,7 +102,7 @@ library. `FakeBroker` shows what a peer sends to the broker itself, the
 
 1. The version in `pyproject.toml` and in `vrpc/_version.py`
 2. `CHANGELOG.md`: what a user of the library notices, with the date
-3. `pytest` and `mypy`, and CI green on master
+3. `pytest`, `mypy` and `ruff`, and CI green on master
 4. `./release.sh` on master, from the activated virtual environment: it
    builds, uploads to PyPI, tags `v<version>` and pushes. The maintainer runs
    it.

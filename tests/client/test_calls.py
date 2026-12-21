@@ -25,7 +25,18 @@ async def test_arguments_arrive_in_order(calc):
 
 @pytest.mark.parametrize(
     "value",
-    [None, True, 0, -1.5, "", "größer ✓ 日本", [], {}, [1, [2, {"a": None}]], "x" * 100_000],
+    [
+        None,
+        True,
+        0,
+        -1.5,
+        "",
+        "größer ✓ 日本",
+        [],
+        {},
+        [1, [2, {"a": None}]],
+        "x" * 100_000,
+    ],
     ids=lambda value: repr(value)[:20],
 )
 async def test_a_value_comes_back_as_it_was_sent(calc, value):
@@ -130,17 +141,23 @@ async def test_every_request_has_an_id_of_its_own(start_client, scripted):
 async def test_an_error_object_is_raised_with_its_message(start_client, scripted):
     # MSG-7
     client = await start_client(knows=scripted)
-    call = asyncio.ensure_future(client.call_static("Thing", "work", agent=scripted.name))
+    call = asyncio.ensure_future(
+        client.call_static("Thing", "work", agent=scripted.name)
+    )
     scripted.answer(await scripted.request(), e={"message": "no way", "cause": None})
     with pytest.raises(Exception, match="no way"):
         await call
 
 
-async def test_an_error_that_is_a_plain_string_is_raised_as_well(start_client, scripted):
+async def test_an_error_that_is_a_plain_string_is_raised_as_well(
+    start_client, scripted
+):
     # MSG-7: agents of other languages and older ones send one
     client = await start_client(knows=scripted, timeout=2)
     client.on("error", lambda error: None)
-    call = asyncio.ensure_future(client.call_static("Thing", "work", agent=scripted.name))
+    call = asyncio.ensure_future(
+        client.call_static("Thing", "work", agent=scripted.name)
+    )
     scripted.answer(await scripted.request(), e="plainly no")
     with pytest.raises(Exception, match="plainly no"):
         await call
@@ -149,7 +166,9 @@ async def test_an_error_that_is_a_plain_string_is_raised_as_well(start_client, s
 async def test_a_promise_is_awaited_until_its_second_answer(start_client, scripted):
     # CALL-7
     client = await start_client(knows=scripted)
-    call = asyncio.ensure_future(client.call_static("Thing", "work", agent=scripted.name))
+    call = asyncio.ensure_future(
+        client.call_static("Thing", "work", agent=scripted.name)
+    )
     request = await scripted.request()
     scripted.answer(request, r="__p__work-1")
     await asyncio.sleep(0.2)
@@ -160,7 +179,9 @@ async def test_a_promise_is_awaited_until_its_second_answer(start_client, script
 
 async def test_a_promise_that_fails_raises(start_client, scripted):
     client = await start_client(knows=scripted)
-    call = asyncio.ensure_future(client.call_static("Thing", "work", agent=scripted.name))
+    call = asyncio.ensure_future(
+        client.call_static("Thing", "work", agent=scripted.name)
+    )
     request = await scripted.request()
     scripted.answer(request, r="__p__work-2")
     scripted.answer({"s": request["s"], "i": "__p__work-2"}, e={"message": "later no"})
@@ -171,26 +192,37 @@ async def test_a_promise_that_fails_raises(start_client, scripted):
 async def test_an_answer_nobody_waits_for_harms_nobody(start_client, scripted):
     client = await start_client(knows=scripted)
     scripted.answer({"s": client.get_connection_id(), "i": "unknown"}, r=1)
-    call = asyncio.ensure_future(client.call_static("Thing", "work", agent=scripted.name))
+    call = asyncio.ensure_future(
+        client.call_static("Thing", "work", agent=scripted.name)
+    )
     scripted.answer(await scripted.request(), r="fine")
     assert await call == "fine"
 
 
-@pytest.mark.parametrize("payload", ["no json", "5", "[1]", '"text"', "null", "{}"], ids=repr)
-async def test_a_message_that_is_no_answer_harms_nobody(start_client, scripted, payload):
+@pytest.mark.parametrize(
+    "payload", ["no json", "5", "[1]", '"text"', "null", "{}"], ids=repr
+)
+async def test_a_message_that_is_no_answer_harms_nobody(
+    start_client, scripted, payload
+):
     # TR-5
     client = await start_client(knows=scripted, timeout=2)
     client.on("error", lambda error: None)
     scripted.say(client.get_connection_id(), payload)
     scripted.say(f"{client.get_connection_id()}/s1", payload)
-    call = asyncio.ensure_future(client.call_static("Thing", "work", agent=scripted.name))
+    call = asyncio.ensure_future(
+        client.call_static("Thing", "work", agent=scripted.name)
+    )
     scripted.answer(await scripted.request(), r="fine")
     assert await call == "fine"
 
 
 async def test_a_client_serves_while_a_call_fails(calc):
     results = await asyncio.gather(
-        calc.fail("one"), calc.echo(1), calc.fail("two"), calc.echo(2),
+        calc.fail("one"),
+        calc.echo(1),
+        calc.fail("two"),
+        calc.echo(2),
         return_exceptions=True,
     )
     assert [isinstance(result, Exception) for result in results] == [

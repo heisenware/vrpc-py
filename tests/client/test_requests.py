@@ -150,7 +150,9 @@ async def test_a_probe_is_answered_with_the_presence_of_the_connection(
     client = await start_client()
     presence = f"{client.get_connection_id()}/__clientInfo__"
     await in_thread(connection.subscribe, presence)
-    connection.publish(f"{client.get_connection_id()}/__probe__", {"agent": "press-7", "v": 4})
+    connection.publish(
+        f"{client.get_connection_id()}/__probe__", {"agent": "press-7", "v": 4}
+    )
     await eventually(lambda: connection.on(presence), "the answer", 3)
     assert connection.on(presence)[0]["json"] == {
         "status": "online",
@@ -165,12 +167,16 @@ async def test_probes_that_arrive_together_are_answered_once(start_client, conne
     presence = f"{client.get_connection_id()}/__clientInfo__"
     await in_thread(connection.subscribe, presence)
     for agent in ("press-1", "press-2", "press-3"):
-        connection.publish(f"{client.get_connection_id()}/__probe__", {"agent": agent, "v": 4})
+        connection.publish(
+            f"{client.get_connection_id()}/__probe__", {"agent": agent, "v": 4}
+        )
     await eventually(lambda: connection.on(presence), "the answer", 3)
     await asyncio.sleep(0.4)
     assert len(connection.on(presence)) == 1
     # and a later one again
-    connection.publish(f"{client.get_connection_id()}/__probe__", {"agent": "press-1", "v": 4})
+    connection.publish(
+        f"{client.get_connection_id()}/__probe__", {"agent": "press-1", "v": 4}
+    )
     await eventually(lambda: len(connection.on(presence)) == 2, "the next answer", 3)
 
 
@@ -180,7 +186,9 @@ async def test_a_probe_of_what_is_no_agent_is_ignored(start_client, connection, 
     client = await start_client()
     presence = f"{client.get_connection_id()}/__clientInfo__"
     await in_thread(connection.subscribe, presence)
-    connection.publish(f"{client.get_connection_id()}/__probe__", {"agent": agent, "v": 4})
+    connection.publish(
+        f"{client.get_connection_id()}/__probe__", {"agent": agent, "v": 4}
+    )
     await asyncio.sleep(0.4)
     assert connection.on(presence) == []
 
@@ -218,7 +226,9 @@ async def test_a_listener_is_taken_back_with_a_remover_from_an_older_agent(
 async def test_the_twin_an_older_agent_lists_takes_a_listener_back(
     start_client, start_scripted
 ):
-    scripted = start_scripted(v=3, instances=["thing-1"], functions=("on_value", "off_value"))
+    scripted = start_scripted(
+        v=3, instances=["thing-1"], functions=("on_value", "off_value")
+    )
     client = await start_client(knows=scripted)
     thing = await client.get_instance("thing-1")
     heard = Heard()
@@ -233,7 +243,9 @@ async def test_the_twin_an_older_agent_lists_takes_a_listener_back(
     assert await withdrawing is True
 
 
-async def test_what_an_older_agent_has_no_twin_for_ends_here(start_client, start_scripted):
+async def test_what_an_older_agent_has_no_twin_for_ends_here(
+    start_client, start_scripted
+):
     scripted = start_scripted(v=3, instances=["thing-1"], functions=("on_value",))
     client = await start_client(knows=scripted)
     thing = await client.get_instance("thing-1")
@@ -317,7 +329,9 @@ async def test_the_entries_of_an_older_agent_read_as_those_of_protocol_4(
 ):
     scripted = start_scripted(v=3, instances=["a", "b", "c"])
     client = await start_client(knows=scripted)
-    calling = asyncio.ensure_future(client.call_all("Thing", "work", agent=scripted.name))
+    calling = asyncio.ensure_future(
+        client.call_all("Thing", "work", agent=scripted.name)
+    )
     request = await scripted.request("__static__/__callAll__")
     assert request["a"] == ["work"]
     entries = [
@@ -406,7 +420,9 @@ async def test_an_answered_error_names_the_call_and_holds_what_the_agent_said(
 ):
     client = await start_client(knows=scripted)
     calling = call(client, scripted)
-    scripted.answer(await scripted.request(), e={"message": "stuck", "cause": {"code": 7}})
+    scripted.answer(
+        await scripted.request(), e={"message": "stuck", "cause": {"code": 7}}
+    )
     with pytest.raises(vrpc.RemoteError) as failure:
         await calling
     assert str(failure.value) == f"[vrpc {scripted.name}-Thing-work]: stuck"
@@ -571,4 +587,3 @@ async def test_a_request_to_an_instance_is_judged_by_the_instances_of_its_class(
     # where it was not told the topic it gives no reason, and does not raise
     assert client._why_unanswered(name, None) == ""
     assert client._why_unanswered(name, "test/short") == ""
-

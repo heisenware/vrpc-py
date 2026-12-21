@@ -19,7 +19,9 @@ async def test_the_agent_event_carries_the_agent_info(start_client, start_agent)
     heard = []
     client.on("agent", heard.append)
     agent = start_agent("-v", "1.2")
-    await eventually(lambda: [info for info in heard if info["agent"] == agent.name], "it")
+    await eventually(
+        lambda: [info for info in heard if info["agent"] == agent.name], "it"
+    )
     assert [info for info in heard if info["agent"] == agent.name][0] == {
         "domain": "test",
         "agent": agent.name,
@@ -120,8 +122,7 @@ async def test_the_system_information_tells_what_every_agent_offers(
 async def test_a_client_that_needs_meta_data_gets_it(start_client, agent):
     client = await start_client(knows=agent, requires_schema=True)
     await eventually(
-        lambda: "Documented"
-        in client.get_system_information()[agent.name]["classes"],
+        lambda: "Documented" in client.get_system_information()[agent.name]["classes"],
         "the class info",
     )
     meta = client.get_system_information()[agent.name]["classes"]["Documented"]["meta"]
@@ -145,15 +146,19 @@ async def test_a_deleted_instance_is_told(start_client, agent, connection):
     gone = []
     client.on("instanceGone", lambda names, where: gone.append((names, where)))
     await eventually(
-        lambda: name
-        in client.get_system_information()[agent.name]["classes"]
-        .get("Calc", {})
-        .get("instances", []),
+        lambda: (
+            name
+            in client.get_system_information()[agent.name]["classes"]
+            .get("Calc", {})
+            .get("instances", [])
+        ),
         "the client to know the instance",
     )
     await in_thread(connection.call, agent, "Calc/__delete__", [name])
     await eventually(lambda: gone, "it to be told")
-    assert gone == [([name], {"domain": "test", "agent": agent.name, "className": "Calc"})]
+    assert gone == [
+        ([name], {"domain": "test", "agent": agent.name, "className": "Calc"})
+    ]
 
 
 async def test_an_isolated_instance_is_not_told(start_client, agent, connection):
@@ -175,7 +180,10 @@ async def test_an_agent_that_unregistered_is_forgotten_by_who_heard_of_it(
     agent = start_agent()
     client = await start_client(knows=agent)
     statuses, gone = [], []
-    client.on("agent", lambda info: info["agent"] == agent.name and statuses.append(info["status"]))
+    client.on(
+        "agent",
+        lambda info: info["agent"] == agent.name and statuses.append(info["status"]),
+    )
     client.on("agentGone", gone.append)
     await in_thread(connection.call, agent, "Program/end", [True])
     await eventually(lambda: gone, "the agent to be gone", 5)
@@ -252,7 +260,9 @@ async def test_functions_listed_with_their_signatures_are_named_once(
     assert functions == ["read", "read", "move", "stop"]
 
 
-async def test_an_agent_that_is_offline_is_unregistered(start_client, start_agent, connect):
+async def test_an_agent_that_is_offline_is_unregistered(
+    start_client, start_agent, connect
+):
     agent = start_agent()
     client = await start_client(knows=agent)
     await eventually(
@@ -261,7 +271,9 @@ async def test_an_agent_that_is_offline_is_unregistered(start_client, start_agen
     # one that serves is nobody's to clear
     assert await client.unregister_agent(agent.name) is False
     agent.kill()
-    await eventually(lambda: agent.name not in client.get_available_agents(), "it to go")
+    await eventually(
+        lambda: agent.name not in client.get_available_agents(), "it to go"
+    )
     assert await client.unregister_agent(agent.name) is True
     assert agent.name not in client.get_available_agents(must_be_online=False)
     await asyncio.sleep(0.3)

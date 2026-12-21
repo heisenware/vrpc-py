@@ -149,7 +149,10 @@ def test_a_class_without_a_list_offers_every_protocol_function():
 
 
 def test_call_all_of_a_class_that_is_not_there_finds_no_function():
-    assert message(request("Nope", "__callAll__", "read")) == "Could not find function: read"
+    assert (
+        message(request("Nope", "__callAll__", "read"))
+        == "Could not find function: read"
+    )
 
 
 def test_taking_all_listeners_back_from_what_is_not_there_is_answered_with_true():
@@ -349,7 +352,9 @@ def test_a_registered_instance_cannot_offer_other_than_its_class():
 def test_an_instance_registered_under_another_class_leaves_the_first():
     told = []
     for event in ("register", "instanceNew", "instanceGone"):
-        VrpcAdapter.on(event, lambda data, event=event: told.append((event, data["className"])))
+        VrpcAdapter.on(
+            event, lambda data, event=event: told.append((event, data["className"]))
+        )
     lamp = Lamp()
     VrpcAdapter.register_instance(lamp, "Lamp", "mine")
     VrpcAdapter.register_instance(lamp, "Lamp", "mine")
@@ -368,7 +373,9 @@ def test_names_are_checked_in_the_words_of_the_reference():
     VrpcAdapter.create("Lamp", "lamp")
     with pytest.raises(ValueError) as refusal:
         VrpcAdapter.register(type("lamp", (), {}))
-    assert str(refusal.value) == 'Cannot register class "lamp": an instance has that name'
+    assert (
+        str(refusal.value) == 'Cannot register class "lamp": an instance has that name'
+    )
     with pytest.raises(ValueError) as refusal:
         VrpcAdapter.register_instance(Lamp(), "Same", "Same")
     assert str(refusal.value) == 'Invalid instance name: "Same" is the name of a class'
@@ -391,7 +398,13 @@ def test_the_functions_of_an_event_emitter_are_declared_free_of_side_effects():
     meta = VrpcAdapter.get_meta_data("Bell")
     assert meta == {
         name: {"nosideeffects": True}
-        for name in ("on", "add_listener", "once", "remove_listener", "remove_all_listeners")
+        for name in (
+            "on",
+            "add_listener",
+            "once",
+            "remove_listener",
+            "remove_all_listeners",
+        )
     }
     assert "ring" in VrpcAdapter._function_registry["Bell"]["member_functions"]
 
@@ -635,7 +648,10 @@ def test_a_withdrawal_at_an_instance_does_not_reach_what_a_class_holds(sent):
     request("Source", "on_any", held, v=4)
 
     def subscribed():
-        return [len(it["subscriptions"]) for it in request("Source", "__registrations__")["r"]]
+        return [
+            len(it["subscriptions"])
+            for it in request("Source", "__registrations__")["r"]
+        ]
 
     request("Source", "__unsubscribe__", {"id": held, "context": "Source"})
     assert subscribed() == [1]

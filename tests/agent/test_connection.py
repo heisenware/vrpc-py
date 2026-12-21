@@ -172,10 +172,17 @@ def test_what_an_earlier_run_left_behind_is_cleared(start_agent, connect):
     left = connect()
     name = "returning"
     for level in ("__classInfo__", "__classInfoConcise__"):
-        info = {"className": "Ghost", "instances": ["old"], "memberFunctions": [], "v": 3}
+        info = {
+            "className": "Ghost",
+            "instances": ["old"],
+            "memberFunctions": [],
+            "v": 3,
+        }
         left.publish(f"test/{name}/Ghost/{level}", info, retain=True)
     left.subscribe(f"test/{name}/Ghost/+")
-    until(lambda: len(left.on(f"test/{name}/Ghost/__classInfo__")) == 1, "it to be kept")
+    until(
+        lambda: len(left.on(f"test/{name}/Ghost/__classInfo__")) == 1, "it to be kept"
+    )
     agent = start_agent(name=name)
     for level in ("__classInfo__", "__classInfoConcise__"):
         until(

@@ -48,7 +48,8 @@ def test_every_other_function_has_side_effects():
 
 def test_meta_at_registration_merges_over_the_docstrings():
     VrpcAdapter.register(
-        Sensor, meta={"status": {"nosideeffects": True}, "read": {"nosideeffects": False}}
+        Sensor,
+        meta={"status": {"nosideeffects": True}, "read": {"nosideeffects": False}},
     )
     meta = VrpcAdapter.get_meta_data("Sensor")
     assert meta["status"] == {"nosideeffects": True}
@@ -87,16 +88,30 @@ def test_the_protocol_functions_answer_by_the_protocol():
     info = {
         "memberFunctions": ["read"],
         "staticFunctions": ["__createShared__"],
-        "meta": {"read": {"nosideeffects": True}, "__createShared__": {"nosideeffects": True}},
+        "meta": {
+            "read": {"nosideeffects": True},
+            "__createShared__": {"nosideeffects": True},
+        },
     }
     assert nosideeffects(info, "__registrations__") is True
     assert nosideeffects(info, "__unsubscribe__") is True
-    for name in ["__createShared__", "__createIsolated__", "__delete__", "__end__", "__callAll__", "__callMatching__"]:
+    for name in [
+        "__createShared__",
+        "__createIsolated__",
+        "__delete__",
+        "__end__",
+        "__callAll__",
+        "__callMatching__",
+    ]:
         assert nosideeffects(info, name) is False
 
 
 def test_an_unlisted_or_unknown_function_has_side_effects():
-    info = {"memberFunctions": ["read"], "staticFunctions": [], "meta": {"hidden": {"nosideeffects": True}}}
+    info = {
+        "memberFunctions": ["read"],
+        "staticFunctions": [],
+        "meta": {"hidden": {"nosideeffects": True}},
+    }
     assert nosideeffects(info, "hidden") is False
     assert nosideeffects(None, "read") is False
     assert nosideeffects(info, None) is False

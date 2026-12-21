@@ -868,7 +868,10 @@ class VrpcAdapter:
         entries = [
             entry
             for entry in json_obj["a"]
-            if not (isinstance(entry, dict) and entry.get("context") in cls._function_registry)
+            if not (
+                isinstance(entry, dict)
+                and entry.get("context") in cls._function_registry
+            )
         ]
         cls._registrations.unsubscribe(entries, json_obj.get("s"))
         json_obj["r"] = True
@@ -929,7 +932,9 @@ class VrpcAdapter:
             )
             if not is_remover and func_name not in listed:
                 raise AttributeError(f"Could not find function: {func_name}")
-            cls._settle(json_obj, cls._subscribe(json_obj, context_name, target, listed))
+            cls._settle(
+                json_obj, cls._subscribe(json_obj, context_name, target, listed)
+            )
             return
         if func_name not in listed:
             raise AttributeError(f"Could not find function: {func_name}")
@@ -940,7 +945,11 @@ class VrpcAdapter:
         # fail on a listener that is no function. Only a call with a place
         # for a listener is such a remover: a class's own off() - a lamp, a
         # relay - takes no event and no listener, and is called.
-        if func_name in _REMOVERS and len(unwrapped) >= 2 and not callable(unwrapped[1]):
+        if (
+            func_name in _REMOVERS
+            and len(unwrapped) >= 2
+            and not callable(unwrapped[1])
+        ):
             json_obj["r"] = True
             return
 
@@ -1048,7 +1057,9 @@ class VrpcAdapter:
 
         def done(instance_id, val):
             # an instance that returned nothing has nothing next to its name
-            return {"id": instance_id} if val is None else {"id": instance_id, "val": val}
+            return (
+                {"id": instance_id} if val is None else {"id": instance_id, "val": val}
+            )
 
         calls = []
         for instance_id, data in list(cls._instances.items()):
@@ -1096,7 +1107,8 @@ class VrpcAdapter:
             if any(cls._is_promise(call.get("val")) for call in calls):
                 cls._settle(json_obj, await_all())
             json_obj["r"] = [
-                call if "err" in call else done(call["id"], call["val"]) for call in calls
+                call if "err" in call else done(call["id"], call["val"])
+                for call in calls
             ]
             return
         cls._settle(json_obj, await_all())
@@ -1272,9 +1284,7 @@ class VrpcAdapter:
             ) from None
 
         cls._correlation_id += 1
-        promise_id = (
-            f"__p__{json_obj['f']}-{cls._process_id}-{cls._correlation_id}"
-        )
+        promise_id = f"__p__{json_obj['f']}-{cls._process_id}-{cls._correlation_id}"
         json_obj["r"] = promise_id
         sender = json_obj.get("s")
 
@@ -1394,7 +1404,9 @@ class VrpcAdapter:
         member_functions, static_functions = [], []
         is_emitter = cls._is_emitter(klass)
         for name in dir(klass):
-            if name in cls._blacklist or (name.startswith("__") and name.endswith("__")):
+            if name in cls._blacklist or (
+                name.startswith("__") and name.endswith("__")
+            ):
                 continue
             if only_public and name.startswith("_"):
                 continue

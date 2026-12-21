@@ -48,6 +48,13 @@ jobs:
       - name: Fetch the broker
         run: docker pull "$(python -c 'from tests.harness import BROKER_IMAGE; print(BROKER_IMAGE)')"
 
+      # The code is laid out by the formatter and free of what the linter
+      # calls a mistake
+      - name: Check Style
+        run: |
+          ruff format --check .
+          ruff check .
+
       # The package is typed: what its public functions promise holds
       - name: Check Types
         run: mypy

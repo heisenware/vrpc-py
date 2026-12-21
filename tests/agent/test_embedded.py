@@ -4,7 +4,6 @@ import asyncio
 import platform
 import re
 import sys
-from contextlib import suppress
 
 import aiomqtt
 import pytest
@@ -111,7 +110,9 @@ def test_a_broker_that_is_no_url_is_refused(broker):
 
 async def test_an_agent_whose_broker_is_not_there_keeps_trying():
     # as vrpc-js does: it tells that it is offline, and tries again
-    agent = VrpcAgent(broker=f"mqtt://127.0.0.1:{free_port()}", domain="test", agent="a")
+    agent = VrpcAgent(
+        broker=f"mqtt://127.0.0.1:{free_port()}", domain="test", agent="a"
+    )
     told = []
     for event in ("connect", "close", "offline", "reconnect"):
         agent.on(event, lambda event=event: told.append(event))
@@ -146,7 +147,11 @@ async def test_an_agent_the_broker_refuses_tells_so_and_keeps_trying(guarded):
 async def test_an_agent_serves_once_its_broker_takes_its_login(guarded, connect):
     # somebody gave it the right password meanwhile
     agent = VrpcAgent(
-        broker=guarded.url, domain="test", agent=unique("late"), username="Erwin", password="wrong"
+        broker=guarded.url,
+        domain="test",
+        agent=unique("late"),
+        username="Erwin",
+        password="wrong",
     )
     serving = asyncio.ensure_future(agent.serve())
     refused = []

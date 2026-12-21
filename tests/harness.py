@@ -267,9 +267,7 @@ class Broker:
         def in_broker(file):
             return self._dir / file if self._local else f"/mosquitto/config/{file}"
 
-        lines = [
-            f"listener {self.port} 127.0.0.1" if self._local else "listener 1883"
-        ]
+        lines = [f"listener {self.port} 127.0.0.1" if self._local else "listener 1883"]
         if users:
             entries = []
             for name, password in users.items():
@@ -284,13 +282,17 @@ class Broker:
             lines.append("allow_anonymous true")
         if self.tls_port:
             lines += [
-                f"listener {self.tls_port} 127.0.0.1" if self._local else "listener 8883",
+                f"listener {self.tls_port} 127.0.0.1"
+                if self._local
+                else "listener 8883",
                 f"certfile {in_broker('cert.pem')}",
                 f"keyfile {in_broker('key.pem')}",
             ]
         if self.ws_port:
             lines += [
-                f"listener {self.ws_port} 127.0.0.1" if self._local else "listener 9001",
+                f"listener {self.ws_port} 127.0.0.1"
+                if self._local
+                else "listener 9001",
                 "protocol websockets",
             ]
         if self._local and os.getuid() == 0:
@@ -316,8 +318,7 @@ class Broker:
         self._process = Process(command)
         try:
             until(
-                lambda: " running" in self._process.log
-                or not self._process.is_running,
+                lambda: " running" in self._process.log or not self._process.is_running,
                 "the broker",
                 60,
             )
@@ -559,8 +560,9 @@ class FakeBroker:
     def quiet(self, seconds=0.3, timeout=10.0):
         """Returns once the peer has sent nothing for a while"""
         until(
-            lambda: self._received
-            and time.monotonic() - self._received[-1]["at"] > seconds,
+            lambda: (
+                self._received and time.monotonic() - self._received[-1]["at"] > seconds
+            ),
             "the peer to have said all it has to say",
             timeout,
         )

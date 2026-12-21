@@ -16,7 +16,9 @@ class Told:
     def __init__(self, client):
         self.events = []
         for event in ("ended", "lost", "healed", "undelivered"):
-            client.on(event, lambda *args, event=event: self.events.append((event, *args)))
+            client.on(
+                event, lambda *args, event=event: self.events.append((event, *args))
+            )
 
     def of(self, event):
         return [told[1:] for told in self.events if told[0] == event]
@@ -155,7 +157,9 @@ async def test_once_is_called_back_once(client):
 # --- withdrawing ---
 
 
-async def test_what_a_function_subscribed_is_withdrawn(client, agent, connection, sensor):
+async def test_what_a_function_subscribed_is_withdrawn(
+    client, agent, connection, sensor
+):
     # EV-14
     heard = Heard()
     await sensor.on_reading(heard)
@@ -212,7 +216,9 @@ async def test_the_twin_of_an_event_function_withdraws(client):
     assert client.get_subscriptions() == []
 
 
-async def test_vrpc_off_withdraws_at_the_agent_as_well(client, agent, connection, sensor):
+async def test_vrpc_off_withdraws_at_the_agent_as_well(
+    client, agent, connection, sensor
+):
     heard = Heard()
     await sensor.vrpc_on("subscribe", heard)
     await sensor.on_reading(heard)
@@ -384,7 +390,9 @@ async def test_a_subscription_is_lost_with_its_agent_and_heals_when_it_is_back(
     assert await heard.times(3) == [[0], [0], [7]]
 
 
-async def test_a_subscription_is_lost_with_its_instance(client, agent, connection, sensor):
+async def test_a_subscription_is_lost_with_its_instance(
+    client, agent, connection, sensor
+):
     # CL-9: its consumer heals it, the instance has to exist again first
     told, heard = Told(client), Heard()
     await sensor.on_reading(heard)
@@ -447,7 +455,9 @@ async def test_a_function_that_listens_to_all_instances_gets_the_instance_first(
     # ALL-3
     agent = start_agent()
     client = await start_client(knows=agent, agent=agent.name)
-    sensors = [await client.create("Sensor", instance=f"s-{n}", args=[n]) for n in (1, 2)]
+    sensors = [
+        await client.create("Sensor", instance=f"s-{n}", args=[n]) for n in (1, 2)
+    ]
     heard = Heard()
     results = await client.call_all("Sensor", "on_reading", [heard])
     assert sorted(entry["id"] for entry in results) == ["s-1", "s-2"]
@@ -462,7 +472,9 @@ async def test_a_subscription_of_all_instances_stops_at_one_of_them(
     # EV-14: and goes on at the others
     agent = start_agent()
     client = await start_client(knows=agent, agent=agent.name)
-    sensors = [await client.create("Sensor", instance=f"s-{n}", args=[n]) for n in (1, 2)]
+    sensors = [
+        await client.create("Sensor", instance=f"s-{n}", args=[n]) for n in (1, 2)
+    ]
     heard = Heard()
     await client.call_all("Sensor", "on_reading", [heard])
     await heard.times(2)

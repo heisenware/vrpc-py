@@ -166,7 +166,9 @@ def away(start_agent, start_fake_broker, window="1.5", answers_probes=True):
     until(lambda: broker.on(OWNER), "the instance")
     broker.quiet()
     broker.drop()
-    until(lambda: len(broker.on(f"{agent.topic}/__agentInfo__")) == 2, "it to be back", 15)
+    until(
+        lambda: len(broker.on(f"{agent.topic}/__agentInfo__")) == 2, "it to be back", 15
+    )
     return broker, agent
 
 
@@ -208,8 +210,14 @@ def test_a_connection_that_stays_silent_is_treated_as_gone(
     until(lambda: is_deleted(broker, agent), "its instance to be deleted", 5)
     # and it is no longer watched
     until(
-        lambda: f"{OWNER}/__clientInfo__"
-        in [topic for packet in broker.all("unsubscribe") for topic in packet["topics"]],
+        lambda: (
+            f"{OWNER}/__clientInfo__"
+            in [
+                topic
+                for packet in broker.all("unsubscribe")
+                for topic in packet["topics"]
+            ]
+        ),
         "its presence to be unsubscribed",
         3,
     )
@@ -228,7 +236,13 @@ def test_a_connection_that_answers_the_probe_stays(start_agent, start_fake_broke
 def test_a_connection_that_sends_a_request_stays(start_agent, start_fake_broker):
     # AG-15: any request shows that it is there
     broker, agent = away(start_agent, start_fake_broker)
-    request = {"a": [], "i": 2, "s": OWNER, "v": PROTOCOL, "p": "test/host/operator-anna"}
+    request = {
+        "a": [],
+        "i": 2,
+        "s": OWNER,
+        "v": PROTOCOL,
+        "p": "test/host/operator-anna",
+    }
     broker.deliver(f"{agent.topic}/Calc/mine/value", request)
     time.sleep(2.5)
     assert not is_deleted(broker, agent)

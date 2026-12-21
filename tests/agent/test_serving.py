@@ -74,14 +74,20 @@ async def test_the_class_info_precedes_the_answer(serve, connection):
 
     create = await in_thread(connection.send, where, "Thing/__createShared__", ["one"])
     await in_thread(connection.answer, create)
-    answered = position(lambda m: m["topic"] == connection.id and m["json"]["i"] == create)
+    answered = position(
+        lambda m: m["topic"] == connection.id and m["json"]["i"] == create
+    )
     assert position(lists(["one"])) < answered
 
     delete = await in_thread(connection.send, where, "Thing/__delete__", ["one"])
     await in_thread(connection.answer, delete)
-    answered = position(lambda m: m["topic"] == connection.id and m["json"]["i"] == delete)
+    answered = position(
+        lambda m: m["topic"] == connection.id and m["json"]["i"] == delete
+    )
     listed_again = [
-        n for n, m in enumerate(connection.received) if lists([])(m) and n > position(lists(["one"]))
+        n
+        for n, m in enumerate(connection.received)
+        if lists([])(m) and n > position(lists(["one"]))
     ]
     assert listed_again and listed_again[0] < answered
 
@@ -97,7 +103,9 @@ async def test_a_batch_announces_once_what_is_made_step_by_step(serve, connectio
             agent.create("Thing", name)
             await asyncio.sleep(0.1)
         assert len(class_infos(connection, where)) == before
-    await eventually(lambda: len(class_infos(connection, where)) > before, "the class info")
+    await eventually(
+        lambda: len(class_infos(connection, where)) > before, "the class info"
+    )
     await asyncio.sleep(0.2)
     told = class_infos(connection, where)[before:]
     assert [m["json"]["instances"] for m in told] == [["a", "b", "c"]]
@@ -126,7 +134,10 @@ async def test_a_class_that_offers_less_is_reached_for_less(serve, connection):
     assert await in_thread(connection.call, where, "Thing/extra") == "more"
     VrpcAdapter.register(Thing, exclude=["extra"])
     await in_thread(
-        connection.class_info, where, "Thing", lambda info: "extra" not in info["staticFunctions"]
+        connection.class_info,
+        where,
+        "Thing",
+        lambda info: "extra" not in info["staticFunctions"],
     )
     asked = await in_thread(connection.send, where, "Thing/extra")
     assert await in_thread(connection.is_unanswered, asked, where)
@@ -150,7 +161,9 @@ async def test_present_is_answered_for_a_class_only(serve, connection):
     agent, _, where = await serve(sync=SYNC)
     await in_thread(connection.ready, where)
     agent.create("Thing", "one")
-    await in_thread(connection.class_info, where, "Thing", lambda info: info["instances"])
+    await in_thread(
+        connection.class_info, where, "Thing", lambda info: info["instances"]
+    )
     assert await in_thread(connection.call, where, "Thing/__present__") is True
     answer = await in_thread(connection.request, where, "Thing/one/__present__")
     assert answer["e"]["message"] == "Could not find function: __present__"
@@ -184,7 +197,9 @@ async def test_a_constructor_that_raises_is_told(serve, connection, caplog):
     _, _, where = await serve(sync="Picky/version")
     await in_thread(connection.ready, where)
     with caplog.at_level(logging.WARNING, logger="vrpc"):
-        answer = await in_thread(connection.request, where, "Picky/__createShared__", ["p"])
+        answer = await in_thread(
+            connection.request, where, "Picky/__createShared__", ["p"]
+        )
     assert answer["e"]["message"] == "not today"
     said = [record.getMessage() for record in caplog.records]
     assert "Instantiation of Picky failed: not today" in said
@@ -225,7 +240,9 @@ async def test_meta_data_json_cannot_carry_does_not_keep_an_agent_from_serving(
     assert await in_thread(connection.call, where, "Thing/version") == "1.0"
     said = [record.getMessage() for record in caplog.records]
     assert any(it.startswith("Problem during publishing class info:") for it in said)
-    assert (await in_thread(connection.class_info, where, "Thing"))["className"] == "Thing"
+    assert (await in_thread(connection.class_info, where, "Thing"))[
+        "className"
+    ] == "Thing"
 
 
 # --- while the broker is away ---
@@ -241,7 +258,9 @@ async def test_what_arises_while_the_broker_is_away_follows_once_it_is_back(
     agent.on("offline", offline.set)
     broker.drop()
     await asyncio.wait_for(offline.wait(), 5)
-    agent._handle_vrpc_callback({"s": "test/somebody/secret", "i": "__p__work-1", "r": 5})
+    agent._handle_vrpc_callback(
+        {"s": "test/somebody/secret", "i": "__p__work-1", "r": 5}
+    )
     agent._handle_vrpc_callback({"i": "__e__test/somebody/secret/s0", "a": [1]})
     await asyncio.sleep(0.1)
     assert broker.on("test/somebody/secret") == []
@@ -260,7 +279,9 @@ async def test_what_arises_while_the_broker_is_away_follows_once_it_is_back(
 
 
 async def test_every_failure_to_reach_the_broker_is_told():
-    agent = VrpcAgent(broker=f"mqtt://127.0.0.1:{free_port()}", domain="test", agent="a")
+    agent = VrpcAgent(
+        broker=f"mqtt://127.0.0.1:{free_port()}", domain="test", agent="a"
+    )
     errors = []
     agent.on("error", errors.append)
     serving = asyncio.ensure_future(agent.serve())
@@ -281,7 +302,9 @@ async def test_end_is_told_once_the_agent_is_through_with_its_broker(serve, conn
     assert told == ["close", "end"]
     await agent.end()
     assert told == ["close", "end"]
-    assert (await in_thread(connection.agent_info, where, "offline"))["status"] == "offline"
+    assert (await in_thread(connection.agent_info, where, "offline"))[
+        "status"
+    ] == "offline"
 
 
 def test_a_broker_that_refuses_is_asked_less_and_less_often():
@@ -342,7 +365,8 @@ async def test_a_subscription_granted_at_a_lower_qos_is_told(start_fake_broker):
     assert errors[0].topics == [reduced]
     assert re.fullmatch(
         r"Could not subscribe all \d+ topic\(s\) at desired qos=1 but got reduced qos"
-        r" on following 1 topic\(s\): " + re.escape(f'[{{"topic":"{reduced}","qos":0}}]'),
+        r" on following 1 topic\(s\): "
+        + re.escape(f'[{{"topic":"{reduced}","qos":0}}]'),
         str(errors[0]),
     )
     # it is no refusal: nothing is tried again
@@ -358,7 +382,10 @@ async def test_a_subscription_granted_at_a_lower_qos_is_told(start_fake_broker):
 async def login_of(start_fake_broker, url=None, **options):
     broker = start_fake_broker()
     agent = VrpcAgent(
-        broker=url(broker) if url else broker.url, domain="test", agent="named", **options
+        broker=url(broker) if url else broker.url,
+        domain="test",
+        agent="named",
+        **options,
     )
     serving = asyncio.ensure_future(agent.serve())
     await eventually(lambda: broker.all("connect"), "it to connect", 5)
@@ -375,7 +402,10 @@ async def test_an_agent_logs_in_as_itself(start_fake_broker):
     assert re.fullmatch(r"[0-9a-f]{16}", password)
     assert (await login_of(start_fake_broker))[1] == password
     # also one that was given a name and no password
-    assert await login_of(start_fake_broker, username="anna") == ("test/named", password)
+    assert await login_of(start_fake_broker, username="anna") == (
+        "test/named",
+        password,
+    )
 
 
 async def test_an_agent_with_a_token_logs_in_with_it(start_fake_broker):
@@ -383,7 +413,9 @@ async def test_an_agent_with_a_token_logs_in_with_it(start_fake_broker):
     assert login == ("test/named", "secret")
 
 
-async def test_an_agent_logs_in_with_the_name_and_password_it_was_given(start_fake_broker):
+async def test_an_agent_logs_in_with_the_name_and_password_it_was_given(
+    start_fake_broker,
+):
     login = await login_of(start_fake_broker, username="anna", password="12345")
     assert login == ("anna", "12345")
 
@@ -422,7 +454,9 @@ def test_the_url_of_a_broker_says_how_to_reach_it(url, port, is_tls, transport):
         assert options["websocket_path"] == "/mqtt?x=1"
 
 
-@pytest.mark.parametrize("url", ["host", "host:1883", "http://host", "mqtt://", "", None, 5])
+@pytest.mark.parametrize(
+    "url", ["host", "host:1883", "http://host", "mqtt://", "", None, 5]
+)
 def test_what_is_no_url_of_a_broker_is_refused(url):
     with pytest.raises(ValueError, match="Not the URL of a broker"):
         VrpcAgent(broker=url, domain="test")
@@ -439,7 +473,9 @@ def secured():
     broker.end()
 
 
-async def test_tls_encrypts_and_checks_nobody_unless_told(serve, secured, connect, caplog):
+async def test_tls_encrypts_and_checks_nobody_unless_told(
+    serve, secured, connect, caplog
+):
     # as vrpc-js and vrpc-hpp do
     VrpcAdapter.register(Thing)
     with caplog.at_level(logging.WARNING, logger="vrpc"):
@@ -449,9 +485,14 @@ async def test_tls_encrypts_and_checks_nobody_unless_told(serve, secured, connec
     assert any("nobody checks who it goes to" in it for it in said)
 
 
-async def test_a_broker_that_is_to_be_verified_needs_a_certificate_that_is_trusted(secured):
+async def test_a_broker_that_is_to_be_verified_needs_a_certificate_that_is_trusted(
+    secured,
+):
     agent = VrpcAgent(
-        broker=secured.tls_url, domain="test", agent=unique("strict"), verify_broker=True
+        broker=secured.tls_url,
+        domain="test",
+        agent=unique("strict"),
+        verify_broker=True,
     )
     told = []
     for event in ("connect", "error"):
@@ -512,7 +553,7 @@ def test_the_command_line_takes_what_verifies_a_broker(secured, connect):
 
 # --- the program that serves a file ---
 
-ADAPTER = '''
+ADAPTER = """
 from vrpc import VrpcAdapter
 
 
@@ -523,19 +564,23 @@ class Hello:
 
 
 VrpcAdapter.register(Hello)
-'''
+"""
 
 
 def program(*args, cwd):
     return Process(
-        [sys.executable, "-m", "vrpc", *args], env={"PYTHONPATH": str(ROOT)}, cwd=str(cwd)
+        [sys.executable, "-m", "vrpc", *args],
+        env={"PYTHONPATH": str(ROOT)},
+        cwd=str(cwd),
     )
 
 
 def test_the_program_serves_what_a_file_registers(tmp_path, broker, connection):
     (tmp_path / "adapter.py").write_text(ADAPTER)
     name = unique("program")
-    served = program("-d", "test", "-a", name, "-b", broker.url, "-v", "7", cwd=tmp_path)
+    served = program(
+        "-d", "test", "-a", name, "-b", broker.url, "-v", "7", cwd=tmp_path
+    )
     try:
         where = Elsewhere(name)
         info = connection.agent_info(where)
@@ -573,7 +618,9 @@ def test_the_program_names_a_missing_file_as_it_was_given(tmp_path):
     assert "Could not find 'elsewhere/offered.py' file" in run.log
 
 
-def test_the_program_loads_a_file_given_by_its_absolute_path(tmp_path, broker, connection):
+def test_the_program_loads_a_file_given_by_its_absolute_path(
+    tmp_path, broker, connection
+):
     # wherever it is started, and it announces no version when given none
     (tmp_path / "offered").mkdir()
     (tmp_path / "started").mkdir()
@@ -581,7 +628,15 @@ def test_the_program_loads_a_file_given_by_its_absolute_path(tmp_path, broker, c
     file.write_text(ADAPTER)
     name = unique("program")
     served = program(
-        "-d", "test", "-a", name, "-b", broker.url, "-f", str(file), cwd=tmp_path / "started"
+        "-d",
+        "test",
+        "-a",
+        name,
+        "-b",
+        broker.url,
+        "-f",
+        str(file),
+        cwd=tmp_path / "started",
     )
     try:
         where = connection.ready(Elsewhere(name))
@@ -594,9 +649,15 @@ def test_the_program_loads_a_file_given_by_its_absolute_path(tmp_path, broker, c
 @pytest.mark.parametrize(
     "code, said",
     [
-        ("raise RuntimeError('the database password is missing')", "the database password"),
+        (
+            "raise RuntimeError('the database password is missing')",
+            "the database password",
+        ),
         ("def broken(:\n    pass", "SyntaxError"),
-        ("import a_module_nobody_installed", "No module named 'a_module_nobody_installed'"),
+        (
+            "import a_module_nobody_installed",
+            "No module named 'a_module_nobody_installed'",
+        ),
     ],
     ids=["raises", "syntax", "import"],
 )

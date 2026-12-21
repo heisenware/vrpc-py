@@ -149,7 +149,10 @@ async def test_an_instance_is_deleted(client, js_agent, connection):
     await calc.value()
     assert await client.delete(name) is True
     await in_thread(
-        connection.class_info, js_agent, "Calc", lambda info: name not in info["instances"]
+        connection.class_info,
+        js_agent,
+        "Calc",
+        lambda info: name not in info["instances"],
     )
 
 

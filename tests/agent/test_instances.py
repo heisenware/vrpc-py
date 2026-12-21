@@ -12,7 +12,6 @@ def compact(value):
     return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
 
 
-
 def lists(name):
     return lambda info: name in info["instances"]
 
@@ -232,9 +231,7 @@ def test_the_instances_of_a_connection_that_left_give_back_what_they_hold(
     until(lambda: held in connection.call(agent, "Program/closed"), "it to close", 3)
 
 
-def test_an_instance_the_program_makes_through_the_adapter_is_served(
-    agent, connection
-):
+def test_an_instance_the_program_makes_through_the_adapter_is_served(agent, connection):
     # INST-5 holds for it as for one a request made
     name = unique("made")
     connection.call(agent, "Program/make", ["Calc", name, 9])
@@ -242,9 +239,7 @@ def test_an_instance_the_program_makes_through_the_adapter_is_served(
     assert connection.call(agent, f"Calc/{name}/value", timeout=2) == 9
 
 
-def test_an_instance_the_program_registers_while_it_serves_is_served(
-    agent, connection
-):
+def test_an_instance_the_program_registers_while_it_serves_is_served(agent, connection):
     name = unique("registered")
     connection.call(agent, "Program/register_instance", [name, 7])
     connection.class_info(agent, "Calc", lists(name))
@@ -263,9 +258,7 @@ def test_an_instance_the_program_deletes_is_gone(agent, connection):
     assert connection.call(agent, "Program/delete", [name]) is False
 
 
-def test_a_class_the_program_registers_while_it_serves_is_offered(
-    start_agent, connect
-):
+def test_a_class_the_program_registers_while_it_serves_is_offered(start_agent, connect):
     # AG-16
     agent = start_agent()
     watcher = connect()
@@ -312,9 +305,7 @@ def test_an_isolated_instance_is_not_listed(agent, connection):
         assert hidden not in info["instances"]
 
 
-def test_an_isolated_instance_serves_the_connection_that_created_it(
-    agent, connection
-):
+def test_an_isolated_instance_serves_the_connection_that_created_it(agent, connection):
     name = connection.create(agent, "Calc", 4, is_isolated=True)
     assert connection.call(agent, f"Calc/{name}/add", [1]) == 5
 
@@ -384,6 +375,8 @@ def test_an_instance_the_program_makes_while_it_serves_is_called(agent, connecti
 def test_many_instances_are_listed_and_called(start_agent, connection):
     agent = start_agent()
     names = [connection.create(agent, "Calc", n, name=f"calc-{n}") for n in range(20)]
-    info = connection.class_info(agent, "Calc", lambda info: len(info["instances"]) == 20)
+    info = connection.class_info(
+        agent, "Calc", lambda info: len(info["instances"]) == 20
+    )
     assert sorted(info["instances"]) == sorted(names)
     assert [connection.call(agent, f"Calc/{n}/value") for n in names] == list(range(20))

@@ -181,7 +181,9 @@ def test_creating_and_deleting_is_told_to_the_program():
     VrpcAdapter.register(Calc)
     told = []
     for event in ("create", "beforeDelete", "delete"):
-        VrpcAdapter._emitter.on(event, lambda data, event=event: told.append((event, data)))
+        VrpcAdapter._emitter.on(
+            event, lambda data, event=event: told.append((event, data))
+        )
     call("Calc", "__createShared__", "mine", 4)
     call("Calc", "__delete__", "mine")
     assert told == [
@@ -249,7 +251,9 @@ def test_call_all_tells_which_instance_failed():
     VrpcAdapter.register(Picky)
     VrpcAdapter.create("Picky", "small", [1])
     VrpcAdapter.create("Picky", "big", [100])
-    results = {entry["id"]: entry for entry in call("Picky", "__callAll__", "fits", 10)["r"]}
+    results = {
+        entry["id"]: entry for entry in call("Picky", "__callAll__", "fits", 10)["r"]
+    }
     assert results["small"]["val"] is True
     error = results["big"]["err"]
     assert (error["message"] if isinstance(error, dict) else error) == "does not fit"

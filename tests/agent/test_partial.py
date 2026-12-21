@@ -54,7 +54,11 @@ def test_a_function_that_is_not_offered_is_not_reached(agent, connection):
     assert connection.call(agent, f"Shown/{name}/read") == 5
     assert connection.call(agent, "Shown/unit") == "bar"
     # CALL-3: no agent subscribes the topic of what a class does not list
-    for target in ("Shown/calibrate", "Shown/__createIsolated__", "Kept/__createIsolated__"):
+    for target in (
+        "Shown/calibrate",
+        "Shown/__createIsolated__",
+        "Kept/__createIsolated__",
+    ):
         i = connection.send(agent, target, [unique("never")])
         assert connection.is_unanswered(i, agent)
 

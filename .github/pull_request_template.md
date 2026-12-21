@@ -11,4 +11,4 @@
 - [ ] A test fails without this change and passes with it
 - [ ] The documentation says what the code now does
 - [ ] An entry in the top section of `CHANGELOG.md`
-- [ ] `pytest` passes, as `AGENTS.md` describes
+- [ ] `pytest`, `mypy` and `ruff` pass, as `AGENTS.md` describes

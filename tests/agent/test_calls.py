@@ -156,9 +156,7 @@ def test_a_function_that_returns_nothing_is_answered(agent, connection, calc):
     assert answer.get("e") is None
 
 
-def test_an_exception_is_answered_as_an_error_with_its_message(
-    agent, connection, calc
-):
+def test_an_exception_is_answered_as_an_error_with_its_message(agent, connection, calc):
     answer = connection.request(agent, f"{calc}/fail", ["out of range"])
     assert error_message(answer) == "out of range"
     assert answer.get("r") is None

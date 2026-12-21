@@ -170,7 +170,9 @@ def test_arguments_are_compared_by_value(agent, connection, other, sensor):
 def test_declaring_a_subscription_again_changes_nothing(agent, connection, sensor):
     # EV-5: subscriptions are sets
     for _ in range(3):
-        assert connection.call(agent, f"{sensor}/on_reading", [connection.subscription()])
+        assert connection.call(
+            agent, f"{sensor}/on_reading", [connection.subscription()]
+        )
     connection.call(agent, f"{sensor}/read", [6])
     connection.settle(agent)
     assert connection.events() == [[5], [6]]
@@ -203,8 +205,12 @@ def test_add_listener_is_on_under_one_id(agent, connection, first, second):
     # registration for them, so the second declaration changes nothing (EV-5)
     emitter = f"Emitter/{connection.create(agent, 'Emitter')}"
     subscription = connection.subscription()
-    assert connection.call(agent, f"{emitter}/{first}", ["changed", subscription]) is True
-    assert connection.call(agent, f"{emitter}/{second}", ["changed", subscription]) is True
+    assert (
+        connection.call(agent, f"{emitter}/{first}", ["changed", subscription]) is True
+    )
+    assert (
+        connection.call(agent, f"{emitter}/{second}", ["changed", subscription]) is True
+    )
     listed = connection.call(agent, f"{emitter}/__registrations__")
     assert [(it["function"], len(it["subscriptions"])) for it in listed] == [(first, 1)]
     assert connection.call(agent, f"{emitter}/count", ["changed"]) == 1
@@ -273,7 +279,9 @@ def test_when_the_first_call_fails_every_declaration_fails_and_nothing_is_kept(
     agent, connection, other, sensor
 ):
     # EV-7
-    first = connection.request(agent, f"{sensor}/on_broken", [connection.subscription()])
+    first = connection.request(
+        agent, f"{sensor}/on_broken", [connection.subscription()]
+    )
     second = other.request(agent, f"{sensor}/on_broken", [other.subscription()])
     for caller, promise in ((connection, first["r"]), (other, second["r"])):
         assert error_message(caller.answer(promise, "the outcome")) == "no sensor"
@@ -284,7 +292,9 @@ def test_an_event_function_the_class_does_not_list_is_not_called(
     agent, connection, sensor
 ):
     # CALL-1
-    answer = connection.request(agent, f"{sensor}/_register", [connection.subscription()])
+    answer = connection.request(
+        agent, f"{sensor}/_register", [connection.subscription()]
+    )
     assert error_message(answer) == "Could not find function: _register"
 
 
@@ -608,7 +618,9 @@ def test_removing_what_is_no_listener_of_the_sender_is_answered_with_true(
     agent, connection, emitter, signal
 ):
     # CALL-9: there is nothing of the sender's to remove, and nothing is called
-    assert connection.call(agent, f"{emitter}/remove_listener", ["changed", "x"]) is True
+    assert (
+        connection.call(agent, f"{emitter}/remove_listener", ["changed", "x"]) is True
+    )
     assert connection.call(agent, f"{signal}/off", ["changed", None]) is True
 
 
@@ -681,7 +693,9 @@ def test_a_request_ends_a_registration_for_all_its_subscriptions(
     # EV-20
     for subscriber in (connection, other):
         subscriber.call(agent, f"{sensor}/on_above", [10, subscriber.subscription()])
-    assert connection.call(agent, f"{sensor}/__end__", ["on_above", [10], "anna"]) is True
+    assert (
+        connection.call(agent, f"{sensor}/__end__", ["on_above", [10], "anna"]) is True
+    )
     for subscriber in (connection, other):
         until(lambda: notices(subscriber), "the ended notice")
         assert notices(subscriber)[0]["end"] == {
@@ -765,7 +779,9 @@ def test_the_latest_label_of_a_subscription_counts(agent, connection, sensor):
     for label in ("first", {"app": "second"}):
         connection.call(agent, f"{sensor}/on_reading", [mine], l={mine: label})
     listed = connection.call(agent, f"{sensor}/__registrations__")
-    assert listed[0]["subscriptions"] == [{"label": {"app": "second"}, "callAll": False}]
+    assert listed[0]["subscriptions"] == [
+        {"label": {"app": "second"}, "callAll": False}
+    ]
 
 
 def test_the_registrations_of_a_class_are_its_static_ones(agent, connection, sensor):

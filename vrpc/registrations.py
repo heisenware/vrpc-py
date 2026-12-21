@@ -153,7 +153,11 @@ def release_twin_of(function):
     The function that undoes the call of an event function that returned no
     registration: off_<name> for on_<name>, off for a class's own on
     """
-    twins = {"on": "off", "add_listener": "remove_listener", "addListener": "removeListener"}
+    twins = {
+        "on": "off",
+        "add_listener": "remove_listener",
+        "addListener": "removeListener",
+    }
     if function in twins:
         return twins[function]
     if re.match(r"on(_|[A-Z])", function):
@@ -230,7 +234,9 @@ class _Entry:
 
     @property
     def subscriptions(self):
-        return [s for position in self.positions for s in position.subscriptions.values()]
+        return [
+            s for position in self.positions for s in position.subscriptions.values()
+        ]
 
     @property
     def is_silent(self):
@@ -555,7 +561,9 @@ class Registrations:
             for subscription in list(entry.positions[k].subscriptions.values()):
                 self._publish(
                     {
-                        "a": [entry.name, *inner] if subscription.is_call_all else list(inner),
+                        "a": [entry.name, *inner]
+                        if subscription.is_call_all
+                        else list(inner),
                         "i": subscription.id,
                     },
                     subscription.version,
@@ -592,7 +600,11 @@ class Registrations:
             subscription = position.subscriptions.get(subscription_id)
             if not subscription:
                 subscription = _Subscription(
-                    subscription_id, request.get("s"), bool(is_call_all), entry, position
+                    subscription_id,
+                    request.get("s"),
+                    bool(is_call_all),
+                    entry,
+                    position,
                 )
                 position.subscriptions[subscription_id] = subscription
                 held = self._held.setdefault(subscription_id, {})
@@ -647,11 +659,16 @@ class Registrations:
         def direct(*inner):
             if entry.is_silent:
                 return
-            if subscription.position.subscriptions.get(subscription.id) is not subscription:
+            if (
+                subscription.position.subscriptions.get(subscription.id)
+                is not subscription
+            ):
                 return
             self._publish(
                 {
-                    "a": [entry.name, *inner] if subscription.is_call_all else list(inner),
+                    "a": [entry.name, *inner]
+                    if subscription.is_call_all
+                    else list(inner),
                     "i": subscription.id,
                 },
                 subscription.version,

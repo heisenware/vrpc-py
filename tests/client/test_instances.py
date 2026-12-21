@@ -242,7 +242,9 @@ async def test_call_all_tells_which_instance_failed(start_client, start_agent):
     client = await start_client(knows=agent, agent=agent.name)
     await client.create("Picky", instance="small", args=[1])
     await client.create("Picky", instance="big", args=[100])
-    results = {entry["id"]: entry for entry in await client.call_all("Picky", "fits", [10])}
+    results = {
+        entry["id"]: entry for entry in await client.call_all("Picky", "fits", [10])
+    }
     assert results["small"]["val"] is True
     assert error(results["big"]) == "does not fit"
 
@@ -286,7 +288,9 @@ async def test_the_instances_a_selection_names_are_called(start_client, start_ag
         ("line-1", 0),
         ("line-2", 1),
     ]
-    several = await client.call_all("Calc", "add", [10], instances=["press-1", "line-2"])
+    several = await client.call_all(
+        "Calc", "add", [10], instances=["press-1", "line-2"]
+    )
     assert sorted((entry["id"], entry["val"]) for entry in several) == [
         ("line-2", 11),
         ("press-1", 12),
@@ -313,15 +317,23 @@ async def test_several_agents_are_asked_at_once_and_every_entry_names_its_agent(
         "the client to know all",
     )
     for number, agent in enumerate(agents):
-        await client.create("Calc", instance=f"calc-{number}", args=[number + 1], agent=agent.name)
+        await client.create(
+            "Calc", instance=f"calc-{number}", args=[number + 1], agent=agent.name
+        )
 
     def told(results):
         return sorted((entry["agent"], entry["id"], entry["val"]) for entry in results)
 
-    everywhere = [("core-1", "calc-2", 3), ("edge-1", "calc-0", 1), ("edge-2", "calc-1", 2)]
+    everywhere = [
+        ("core-1", "calc-2", 3),
+        ("edge-1", "calc-0", 1),
+        ("edge-2", "calc-1", 2),
+    ]
     assert told(await client.call_all("Calc", "value")) == everywhere
     assert told(await client.call_all("Calc", "value", agent="*")) == everywhere
-    assert told(await client.call_all("Calc", "value", agent="edge-*")) == everywhere[1:]
+    assert (
+        told(await client.call_all("Calc", "value", agent="edge-*")) == everywhere[1:]
+    )
     listed = await client.call_all("Calc", "value", agent=["core-1", "edge-2"])
     assert told(listed) == [everywhere[0], everywhere[2]]
     one = await client.call_all("Calc", "value", agent="edge-1")
