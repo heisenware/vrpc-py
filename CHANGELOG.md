@@ -3,7 +3,7 @@
 What a user of the library notices. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
-## [3.1.0] - Dec 20 2026
+## [3.1.0] - Dec 21 2026
 
 This version speaks protocol 4, as
 [vrpc-js](https://github.com/heisenware/vrpc-js) from 3.15.0 and vrpc-hpp
