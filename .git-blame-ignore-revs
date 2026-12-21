@@ -1,0 +1,6 @@
+# Commits that changed the layout of the code and nothing else: `git blame`
+# skips them (GitHub does by itself, locally with
+# `git config blame.ignoreRevsFile .git-blame-ignore-revs`)
+
+# Laid the code out with ruff, and let CI check it
+d63248680b3f510c3d937883d2e2f03f8e70db2c
