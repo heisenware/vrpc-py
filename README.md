@@ -2,6 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![PyPI version](https://img.shields.io/pypi/v/vrpc.svg)](https://pypi.org/project/vrpc/)
+[![CI](https://github.com/heisenware/vrpc-py/actions/workflows/ci.yml/badge.svg)](https://github.com/heisenware/vrpc-py/actions/workflows/ci.yml)
 
 **Stop writing API boilerplate.** VRPC (Variadic Remote Procedure Calls) allows you to call Python, Node.js, C++, and Arduino classes across any network as if they were local objects. Perfect for microservices, exposing machine learning models, and directly driving React frontends—without the need for REST, GraphQL, or WebSocket boilerplate.
 
@@ -395,20 +396,29 @@ under the same name.
 
 Write your performance-critical code in **C++**, your data-science scripts in **Python**, your business logic in **Node.js**, and your IoT firmware on **Arduino**. Call them all identically.
 
-- [VRPC for Node.js / Browser](https://github.com/heisenware/vrpc-js)
-- [VRPC for C++](https://github.com/heisenware/vrpc-cpp)
-- [VRPC for Arduino / ESP32](https://github.com/heisenware/vrpc-arduino)
-- [VRPC for React](https://github.com/heisenware/vrpc-react)
+- [vrpc-js](https://github.com/heisenware/vrpc-js) - Node.js and the browser, the reference implementation
+- [vrpc-hpp](https://github.com/heisenware/vrpc-hpp) - C++
+- [vrpc-arduino](https://github.com/heisenware/vrpc-arduino) - Arduino and ESP32
+- [vrpc-react](https://github.com/heisenware/vrpc-react) - React hooks
 
 ## Documentation
 
-For detailed API references, advanced schema validation, and architecture overviews, please visit our official documentation at **[vrpc.io/docs](https://vrpc.io/docs)**.
+This README is the documentation of the Python library, and every public
+class and function says what it does: `help(vrpc.VrpcClient)`. The package
+is typed, so editors and type checkers know its signatures.
 
-## Contributing
+How VRPC works as a whole - concepts, securing a deployment, the protocol -
+is described at **[vrpc.io/docs](https://vrpc.io/docs)**, with the examples
+in JavaScript. For AI assistants, [llms.txt](https://vrpc.io/llms.txt) is the
+index of those pages, and [AGENTS.md](AGENTS.md) describes this repository.
 
-Contributions are welcome! Whether it's reporting a bug, proposing a new feature, or submitting a pull request, we'd love your help to make VRPC even better. Please read our [Contributing Guidelines](CONTRIBUTING.md) to get started.
+## Contributing and security
 
-To run the tests you need mosquitto or Docker for the broker, and Node.js for
+Bug reports and small fixes are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md)
+and the [code of conduct](CODE_OF_CONDUCT.md). Report security issues
+privately, as described in [SECURITY.md](SECURITY.md).
+
+To run the tests you need Docker or mosquitto for the broker, and Node.js for
 the tests against vrpc-js:
 
 ```bash
@@ -418,4 +428,4 @@ pytest
 
 ## License
 
-VRPC is released under the [MIT License](LICENSE).
+[MIT](LICENSE)

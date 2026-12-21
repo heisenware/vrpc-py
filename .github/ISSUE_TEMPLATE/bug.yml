@@ -1,0 +1,56 @@
+name: Bug
+description: Something does not work as documented - code, API or documentation
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time. Security issues do not belong here: please follow the [security policy](https://github.com/heisenware/vrpc-py/blob/master/SECURITY.md).
+  - type: input
+    id: version
+    attributes:
+      label: vrpc version
+      description: "`python -c 'import vrpc; print(vrpc.__version__)'`, or what `vrpc-agent-py --version` prints"
+      placeholder: "3.1.0"
+    validations:
+      required: true
+  - type: input
+    id: python
+    attributes:
+      label: Python and operating system
+      placeholder: "Python 3.12 on Ubuntu 24.04"
+    validations:
+      required: true
+  - type: input
+    id: peers
+    attributes:
+      label: Peer and MQTT broker
+      description: What is on the other side, if another program is involved
+      placeholder: "vrpc-js 3.22.0, Mosquitto 2.0.22"
+  - type: textarea
+    id: happened
+    attributes:
+      label: What happened
+      description: Include the full error message, with its traceback if there is one.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected instead
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: How to reproduce it
+      description: Ideally a small class, how it is registered, and the call.
+      render: python
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: What the logger `vrpc` says. `logging.basicConfig(level=logging.DEBUG)` shows the most.
+      render: text

@@ -1,5 +1,9 @@
 # vrpc/client.py
 
+"""VrpcClient calls what agents serve, and the proxies it hands out stand for instances"""
+
+from __future__ import annotations
+
 import asyncio
 import json
 import logging
@@ -10,7 +14,9 @@ import sys
 import uuid
 import weakref
 from collections import defaultdict, namedtuple
+from collections.abc import Awaitable, Callable, Sequence
 from contextlib import suppress
+from typing import Any, cast
 
 import aiomqtt
 from nanoid import generate as nanoid
@@ -29,6 +35,14 @@ from ._mqtt import (
 from .errors import RemoteError
 from .nosideeffects import nosideeffects as _is_free_of_side_effects
 from .registrations import canonical
+from .types import (
+    CallAllEntry,
+    RegistrationInfo,
+    Subscriber,
+    Subscription,
+    SystemInformation,
+    VrpcProxy,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +67,7 @@ _DECLARED_REGISTRATION = re.compile(
 )
 
 # What update_credentials leaves as it is
-_KEEP = object()
+_KEEP: Any = object()
 
 # A call that waits for an answer: its future, the agent that answers, how
 # errors name it, and the arguments it declared subscriptions with
@@ -112,11 +126,19 @@ class _Proxy:
       vrpc_proxy_id: tells this proxy from every other
     """
 
-    def __init__(self, client, agent, class_name, instance, proxy_id, functions):
-        self.vrpc_client_id = client.get_client_id()
-        self.vrpc_connection_id = client.get_connection_id()
-        self.vrpc_instance_id = instance
-        self.vrpc_proxy_id = proxy_id
+    def __init__(
+        self,
+        client: VrpcClient,
+        agent: str,
+        class_name: str,
+        instance: str,
+        proxy_id: str,
+        functions: Sequence[str],
+    ) -> None:
+        self.vrpc_client_id: str = client.get_client_id()
+        self.vrpc_connection_id: str = client.get_connection_id()
+        self.vrpc_instance_id: str = instance
+        self.vrpc_proxy_id: str = proxy_id
         self._client = client
         self._agent = agent
         self._class_name = class_name
@@ -127,7 +149,7 @@ class _Proxy:
             if name in self._functions:
                 setattr(self, name, self._function(name))
 
-    def __getattr__(self, name):
+    def __getattr__(self, name: str) -> Callable[..., Awaitable[Any]]:
         if name.startswith("_"):
             # what Python itself looks for is no function of the instance
             raise AttributeError(name)
@@ -153,14 +175,14 @@ class _Proxy:
         remote.__name__ = name
         return remote
 
-    async def vrpc_on(self, function_name, *args):
+    async def vrpc_on(self, function_name: str, *args: Any) -> Any:
         """
         Subscribes to a function that calls its handlers again and again,
         whatever its name: every function among the arguments is a handler
         """
         return await self._client._vrpc_on(self, function_name, list(args))
 
-    async def vrpc_off(self, function_name):
+    async def vrpc_off(self, function_name: str) -> bool:
         """
         Withdraws what this client subscribed of a function on this
         instance, and returns whether there was something
@@ -256,22 +278,27 @@ class VrpcClient(EventEmitter):
         domain: str,
         agent: str = "*",
         broker: str = "mqtts://broker.hivemq.com:8883",
-        username: str = None,
-        password: str = None,
-        token: str = None,
+        username: str | None = None,
+        password: str | None = None,
+        token: str | None = None,
         timeout: float = 12,
-        identity: str = None,
+        identity: str | None = None,
         best_effort: bool = True,
         requires_schema: bool = False,
-        mqtt_client_id: str = None,
+        mqtt_client_id: str | None = None,
         observes: bool = False,
         keepalive: int = KEEPALIVE,
         verify_broker: bool = False,
-        ca_file: str = None,
-    ):
+        ca_file: str | None = None,
+    ) -> None:
         """
+        :param domain: what agents and clients share: they see each other
+            within a domain and nobody outside it
         :param agent: the agent that is meant where none is named
         :param broker: <scheme>://<host>[:<port>], with mqtt, mqtts, ws or wss
+        :param username: with a password, what the client logs in with
+        :param token: a token the client logs in with, as its password
+        :param mqtt_client_id: the id at the broker, made up if not given
         :param timeout: how long to wait for a connection and for an answer,
             in seconds
         :param identity: names who uses the client: all its connections tell
@@ -339,48 +366,50 @@ class VrpcClient(EventEmitter):
         self.vrpc_client_id = f"{domain}/{platform.node()}/{identity or self._instance}"
         self._connection_id = f"{domain}/{self.mqtt_client_id}/{nanoid(size=16)}"
 
-        self._agents = defaultdict(lambda: {"classes": {}})
+        self._agents: defaultdict[str, Any] = defaultdict(lambda: {"classes": {}})
         # request id -> who waits for the first answer
-        self._pending_calls = {}
+        self._pending_calls: dict[Any, _Waiting] = {}
         # promise id -> who waits for the second answer
-        self._promises = {}
+        self._promises: dict[Any, _Waiting] = {}
         # callback id -> (function, what was called)
-        self._pending_callbacks = {}
+        self._pending_callbacks: dict[Any, tuple[Any, dict[str, Any]]] = {}
         # topic -> subscription, and what gives each call its topic:
         # callback -> {identity of the subscription -> topic}
-        self._subscriptions = {}
-        self._subscription_topics = {}
+        self._subscriptions: dict[str, _Subscription] = {}
+        self._subscription_topics: dict[Any, dict[str, str]] = {}
         self._subscription_count = 0
         # emitter -> {event -> the one callback standing for that contract}
-        self._emitter_listeners = weakref.WeakKeyDictionary()
-        self._labels = {}
+        self._emitter_listeners: weakref.WeakKeyDictionary[Any, Any] = (
+            weakref.WeakKeyDictionary()
+        )
+        self._labels: dict[Any, Any] = {}
         # the agents to declare the subscriptions again to (CL-6), and
         # agent -> the withdrawals it could not be told yet (CL-11)
-        self._redeclare = set()
-        self._withdrawals = {}
+        self._redeclare: set[str] = set()
+        self._withdrawals: dict[str, Any] = {}
         # <agent>/<class>/<instance> -> the proxies create() was told to keep
-        self._proxies = {}
+        self._proxies: dict[str, Any] = {}
         # <agent>/<class>/<instance> -> the isolated instances this
         # connection created: no class info lists them
-        self._own_isolated = {}
+        self._own_isolated: dict[str, tuple[str, str, str]] = {}
         self._invoke_id = 0
         self._proxy_id = 0
-        self._client = None
+        self._client: Any = None
         # The task that keeps the connection, and those that send something
-        self._runner = None
-        self._tasks = set()
+        self._runner: Any = None
+        self._tasks: set[Any] = set()
         # connected: the broker took the client. The inbox stands once it
         # took the subscriptions as well: answers can arrive.
         self._is_connected = False
         self._inbox_ready = False
-        self._inbox_stands = None
-        self._inbox_waiters = set()
+        self._inbox_stands: Any = None
+        self._inbox_waiters: set[Any] = set()
         self._is_leaving = False
         self._is_silent = False
-        self._failure = None
-        self._probe_timer = None
+        self._failure: BaseException | None = None
+        self._probe_timer: Any = None
         # set to try the broker at once instead of waiting out a back-off
-        self._hurry = None
+        self._hurry: Any = None
         self._backoff = Backoff()
         self._subscribed = Subscriptions(self.qos, self._report)
 
@@ -393,7 +422,7 @@ class VrpcClient(EventEmitter):
 
     # --- Connection ---
 
-    def get_client_id(self):
+    def get_client_id(self) -> str:
         """
         The id of who uses the client: the same for every client constructed
         with the same domain, host and identity. Agents get it with the
@@ -402,7 +431,7 @@ class VrpcClient(EventEmitter):
         """
         return self.vrpc_client_id
 
-    def get_connection_id(self):
+    def get_connection_id(self) -> str:
         """
         The id of this connection, <domain>/<mqttClientId>/<secret>: answers,
         callbacks and events arrive on topics under it. Whoever knows it can
@@ -410,7 +439,7 @@ class VrpcClient(EventEmitter):
         """
         return self._connection_id
 
-    async def connect(self, keep_trying: bool = False):
+    async def connect(self, keep_trying: bool = False) -> None:
         """
         Connects to the broker and returns once requests can be sent: the
         broker took the client and its subscriptions. What the broker
@@ -469,7 +498,12 @@ class VrpcClient(EventEmitter):
             f"Connection trial timed out (> {self.timeout} s)"
         ) from self._failure
 
-    def update_credentials(self, username=_KEEP, password=_KEEP, token=_KEEP):
+    def update_credentials(
+        self,
+        username: str | None = _KEEP,
+        password: str | None = _KEEP,
+        token: str | None = _KEEP,
+    ) -> None:
         """
         Replaces what the client logs in with, a renewed token, say; only
         what is given changes, and None takes it away. A connection that
@@ -487,7 +521,7 @@ class VrpcClient(EventEmitter):
         if self._hurry:
             self._hurry.set()
 
-    async def reconnect_with_token(self, token, agent: str = None):
+    async def reconnect_with_token(self, token: str, agent: str | None = None) -> None:
         """
         Leaves the broker and comes back with another token. The agents do
         not learn of it: what the connection holds with them stays.
@@ -501,7 +535,7 @@ class VrpcClient(EventEmitter):
         self._lose_answers("this client lost its connection")
         await self.connect()
 
-    async def end(self):
+    async def end(self) -> None:
         """
         Says goodbye to the agents it used and disconnects, for good: the
         client does not log in again by itself. What it subscribed is over.
@@ -748,12 +782,12 @@ class VrpcClient(EventEmitter):
     async def create(
         self,
         class_name: str,
-        instance: str = None,
-        args: list = None,
-        agent: str = None,
+        instance: str | None = None,
+        args: Sequence[Any] | None = None,
+        agent: str | None = None,
         is_isolated: bool = False,
         cache_proxy: bool = False,
-    ):
+    ) -> VrpcProxy:
         """
         Creates an instance and returns a proxy to it. One that exists is
         not created again: the proxy is one to what is there. A class that
@@ -801,10 +835,10 @@ class VrpcClient(EventEmitter):
     async def get_instance(
         self,
         instance: str,
-        agent: str = None,
-        class_name: str = None,
+        agent: str | None = None,
+        class_name: str | None = None,
         no_wait: bool = False,
-    ):
+    ) -> VrpcProxy:
         """
         Returns a proxy to an instance that exists: a shared one, or an
         isolated one this client created. Waits for it to be announced, as
@@ -833,10 +867,10 @@ class VrpcClient(EventEmitter):
     async def delete(
         self,
         instance: str,
-        agent: str = None,
-        class_name: str = None,
+        agent: str | None = None,
+        class_name: str | None = None,
         no_wait: bool = False,
-    ):
+    ) -> bool:
         """
         Deletes an instance the client has heard of, and returns whether
         there was one for the agent to delete
@@ -919,8 +953,12 @@ class VrpcClient(EventEmitter):
         self.emit("agentGone", {"domain": self.domain, "agent": agent})
 
     async def call_static(
-        self, class_name: str, function_name: str, args: list = None, agent: str = None
-    ):
+        self,
+        class_name: str,
+        function_name: str,
+        args: Sequence[Any] | None = None,
+        agent: str | None = None,
+    ) -> Any:
         """
         Calls a function of a class itself. A function among the arguments
         is called back once, or again and again where the function is an
@@ -950,14 +988,15 @@ class VrpcClient(EventEmitter):
         self,
         class_name: str,
         function_name: str,
-        args: list = None,
-        agent=None,
-        instances=None,
-    ):
+        args: Sequence[Any] | None = None,
+        agent: str | list[str] | None = None,
+        instances: str | list[str] | None = None,
+    ) -> list[CallAllEntry] | None:
         """
         Calls a function on all shared instances of a class at once, and
         returns one entry per instance: {id, val} or {id, err}. A function
         among the arguments is called with the name of the instance first.
+        A call that only took handlers back returns None.
 
         :param agent: an agent, or several: a name pattern (`edge-*`, `*`
             by default) asks every online agent that offers the class, a
@@ -1086,7 +1125,12 @@ class VrpcClient(EventEmitter):
         ]
         return list(await asyncio.gather(*(call(name) for name in selected)))
 
-    async def get_registrations(self, class_name: str = None, instance: str = None, agent: str = None):
+    async def get_registrations(
+        self,
+        class_name: str | None = None,
+        instance: str | None = None,
+        agent: str | None = None,
+    ) -> list[RegistrationInfo]:
         """
         Lists what is registered on an instance, or on a class itself without
         one: function, arguments, who subscribed (their labels), how many
@@ -1096,13 +1140,13 @@ class VrpcClient(EventEmitter):
 
     async def end_registration(
         self,
-        class_name: str = None,
-        function_name: str = None,
-        args: list = None,
-        instance: str = None,
-        agent: str = None,
-        by: str = None,
-    ):
+        class_name: str | None = None,
+        function_name: str | None = None,
+        args: Sequence[Any] | None = None,
+        instance: str | None = None,
+        agent: str | None = None,
+        by: str | None = None,
+    ) -> bool:
         """
         Ends a registration for all who subscribed to it: each of them is
         told that it ended and by whom. Returns whether there was such a
@@ -1133,7 +1177,7 @@ class VrpcClient(EventEmitter):
         )
         return await self._ask(agent, topic, payload)
 
-    async def unregister_agent(self, agent: str):
+    async def unregister_agent(self, agent: str) -> bool:
         """
         Clears what the broker retains of an agent that is offline, and
         returns whether there was something to clear. Every connected client
@@ -1161,34 +1205,41 @@ class VrpcClient(EventEmitter):
 
     # --- What agents announce ---
 
-    def get_system_information(self) -> dict:
+    def get_system_information(self) -> SystemInformation:
         """All the client has heard: agent -> {status, hostname, version, v, classes}"""
         return dict(self._agents)
 
-    def get_available_agents(self, must_be_online: bool = True) -> list:
+    def get_available_agents(self, must_be_online: bool = True) -> list[str]:
+        """The agents the client has heard of: those that are online, or all"""
         return [
             agent
             for agent, data in self._agents.items()
             if not must_be_online or data.get("status") == "online"
         ]
 
-    def get_available_classes(self, agent: str = None, must_be_online: bool = True) -> list:
+    def get_available_classes(
+        self, agent: str | None = None, must_be_online: bool = True
+    ) -> list[str]:
+        """The classes an agent offers; none while it is offline, unless asked so"""
         return list(self._classes(agent, must_be_online))
 
     def get_available_instances(
-        self, class_name: str, agent: str = None, must_be_online: bool = True
-    ) -> list:
+        self, class_name: str, agent: str | None = None, must_be_online: bool = True
+    ) -> list[str]:
+        """The shared instances of a class, as its agent announced them"""
         return self._instances_of(class_name, agent, must_be_online)
 
     def get_available_member_functions(
-        self, class_name: str, agent: str = None, must_be_online: bool = True
-    ) -> list:
+        self, class_name: str, agent: str | None = None, must_be_online: bool = True
+    ) -> list[str]:
+        """The functions the instances of a class have, by name"""
         info = self._classes(agent, must_be_online).get(class_name, {})
         return self._plain(info.get("memberFunctions"), is_unique=False)
 
     def get_available_static_functions(
-        self, class_name: str, agent: str = None, must_be_online: bool = True
-    ) -> list:
+        self, class_name: str, agent: str | None = None, must_be_online: bool = True
+    ) -> list[str]:
+        """The functions a class itself has, by name, those of the protocol included"""
         info = self._classes(agent, must_be_online).get(class_name, {})
         return self._plain(info.get("staticFunctions"), is_unique=False)
 
@@ -2017,7 +2068,7 @@ class VrpcClient(EventEmitter):
             info["instances"] = subscription.selection
         return info
 
-    def get_subscriptions(self, callback=None) -> list:
+    def get_subscriptions(self, callback: Subscriber | None = None) -> list[Subscription]:
         """
         Lists what the client subscribed: {id, agent, className, instance,
         functionName, event, callAll, confirmed, lost} per subscription, and
@@ -2033,17 +2084,20 @@ class VrpcClient(EventEmitter):
             if callback is None:
                 return []
         return [
-            {
-                "id": subscription.id,
-                **self._subscription_info(subscription),
-                "confirmed": subscription.confirmed,
-                "lost": subscription.lost,
-            }
+            cast(
+                Subscription,
+                {
+                    "id": subscription.id,
+                    **self._subscription_info(subscription),
+                    "confirmed": subscription.confirmed,
+                    "lost": subscription.lost,
+                },
+            )
             for subscription in self._subscriptions.values()
             if callback is None or _ref(subscription.callback) == _ref(callback)
         ]
 
-    def set_subscriber_label(self, callback, label):
+    def set_subscriber_label(self, callback: Subscriber, label: Any) -> None:
         """
         Gives what a function subscribes a label, which agents list with
         their registrations: who listens, say. It is sent with every
@@ -2055,7 +2109,9 @@ class VrpcClient(EventEmitter):
             callback = self._emitter_callback(callback)
         self._labels[_ref(callback)] = label
 
-    async def unsubscribe(self, target, instance: str = None):
+    async def unsubscribe(
+        self, target: str | list[str] | Subscriber, instance: str | None = None
+    ) -> bool:
         """
         Withdraws subscriptions: their events end at once, and every agent
         that holds them is told by id, however they were declared. Returns
@@ -2098,7 +2154,7 @@ class VrpcClient(EventEmitter):
         if not subscriptions and not at_instance:
             return False
         # no event reaches the consumer from here on
-        by_agent = defaultdict(list)
+        by_agent: defaultdict[str, list[Any]] = defaultdict(list)
         for subscription in subscriptions:
             self._drop_subscription(subscription)
             by_agent[subscription.agent].append((subscription, None))

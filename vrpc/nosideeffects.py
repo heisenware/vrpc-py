@@ -1,5 +1,12 @@
 # vrpc/nosideeffects.py
 
+"""Which functions change nothing: what a class declares, read off its class info"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Any
+
 # The protocol's own functions answer for themselves (protocol, section
 # 16.3): a class neither lists all of them nor declares them
 _PROTOCOL = {
@@ -20,7 +27,7 @@ _PROTOCOL = {
 }
 
 
-def nosideeffects(class_info, function_name):
+def nosideeffects(class_info: Mapping[str, Any] | None, function_name: str) -> bool:
     """
     Whether a function's class declares it free of side effects: calling
     it changes nothing another caller, a device or storage could observe

@@ -21,17 +21,17 @@ jobs:
 
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
           cache: "pip"
 
       # The tests of tests/interop talk to vrpc-js, the reference implementation
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -47,6 +47,10 @@ jobs:
       # the configuration a test writes (AppArmor, from Ubuntu 26.04 on)
       - name: Fetch the broker
         run: docker pull "$(python -c 'from tests.harness import BROKER_IMAGE; print(BROKER_IMAGE)')"
+
+      # The package is typed: what its public functions promise holds
+      - name: Check Types
+        run: mypy
 
       - name: Run Tests
         run: pytest

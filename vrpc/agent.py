@@ -1,5 +1,9 @@
 # vrpc/agent.py
 
+"""VrpcAgent serves what a program registered with VrpcAdapter, over MQTT"""
+
+from __future__ import annotations
+
 import asyncio
 import getpass
 import json
@@ -9,8 +13,10 @@ import os
 import platform
 import sys
 from argparse import ArgumentParser, BooleanOptionalAction
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from functools import partial
+from typing import Any
 
 import aiomqtt
 from pyee.asyncio import AsyncIOEventEmitter as EventEmitter
@@ -42,10 +48,14 @@ _QUEUE_MAXIMUM = 10000
 
 class VrpcAgent(EventEmitter):
     """
-    Agent capable of making existing code available for remote control.
-    This class mirrors the logic and capabilities of VrpcAgent.js.
+    Serves what a program registered with VrpcAdapter: it connects to an
+    MQTT broker, announces the classes, and answers the requests of clients,
+    as VrpcAgent.js does.
 
-    Events:
+        agent = VrpcAgent(domain="my-domain", agent="house", broker="mqtt://localhost:1883")
+        await agent.serve()
+
+    Events, listened to with on(<event>, <function>):
       connect: the agent serves: it is connected, the broker took its
         subscriptions, and it announced itself
       offline: the broker could not be reached, or the connection is lost;
@@ -61,20 +71,31 @@ class VrpcAgent(EventEmitter):
 
     def __init__(
         self,
-        agent: str = None,
+        agent: str | None = None,
         domain: str = "vrpc",
         broker: str = "mqtts://broker.hivemq.com:8883",
-        username: str = None,
-        password: str = None,
-        token: str = None,
+        username: str | None = None,
+        password: str | None = None,
+        token: str | None = None,
         version: str = "",
         best_effort: bool = True,
-        mqtt_client_id: str = None,
+        mqtt_client_id: str | None = None,
         presence_window: float = 90,
         verify_broker: bool = False,
-        ca_file: str = None,
-    ):
+        ca_file: str | None = None,
+    ) -> None:
         """
+        :param agent: the name clients reach the agent under; one that is
+            stable for this installation if not given
+        :param domain: what agents and clients share: they see each other
+            within a domain and nobody outside it
+        :param broker: the URL of the MQTT broker: mqtt, mqtts, ws or wss
+        :param token: a token the agent logs in with, as its password
+        :param version: the version of your program, which clients see
+        :param best_effort: publishes and subscribes at QoS 0; without, at
+            QoS 1, which rides out short connection losses at some cost
+        :param mqtt_client_id: the id at the broker, derived from domain and
+            agent if not given
         :param username: with a password, what the agent logs in with.
             Without a password it logs in as <domain>/<agent>, with a token
             if it has one and else with a password that follows from where it
@@ -134,11 +155,11 @@ class VrpcAgent(EventEmitter):
         self.mqtt_client_id = mqtt_client_id or self._generate_mqtt_client_id()
         self.base_topic = f"{self.domain}/{self.agent}"
 
-        self._client = None
-        self._loop = None
+        self._client: Any = None
+        self._loop: Any = None
         # The task that keeps the connection, and those that send something
-        self._runner = None
-        self._tasks = set()
+        self._runner: Any = None
+        self._tasks: set[Any] = set()
         self._is_ending = False
         self._is_leaving = False
         self._has_ended = True
@@ -146,30 +167,30 @@ class VrpcAgent(EventEmitter):
         # The connections whose presence the agent subscribes (AG-10), the
         # client ids of those that answer probes, and those that have yet
         # to show that they are there after the agent was away (AG-15)
-        self._watched = set()
-        self._answering = {}
-        self._unconfirmed = set()
+        self._watched: set[str] = set()
+        self._answering: dict[str, Any] = {}
+        self._unconfirmed: set[str] = set()
         self._connections = 0
         self._subscriptions = Subscriptions(self.qos, self._report)
         # What the adapter told that changes the topics or the class infos,
         # whether a request is at work that deals with it before its answer,
         # the classes whose class info is due, and how many batches hold
         # them back
-        self._changes = []
+        self._changes: list[Any] = []
         self._is_handling = False
-        self._due = []
+        self._due: list[str] = []
         self._held = 0
         # whether this connection announced the agent, the static topics it
         # subscribed per class, and what arose while the broker was away
         self._is_announced = False
-        self._static_topics = {}
-        self._queued = []
+        self._static_topics: dict[str, Any] = {}
+        self._queued: list[Any] = []
 
         VrpcAdapter.on_callback(self._handle_vrpc_callback)
         self.on("error", lambda err: logger.debug(f"Agent error: {err}"))
 
     @staticmethod
-    def from_commandline(**defaults):
+    def from_commandline(**defaults: Any) -> VrpcAgent:
         """
         Constructs an agent from the arguments of the command line, which are
         those of vrpc-js and vrpc-hpp.
@@ -241,7 +262,7 @@ class VrpcAgent(EventEmitter):
         args = parser.parse_args()
         return VrpcAgent(**vars(args))
 
-    async def serve(self):
+    async def serve(self) -> None:
         """
         Connects the agent to the broker and serves until end() is called. A
         broker that is not there, or goes away, is tried again and again:
@@ -290,7 +311,7 @@ class VrpcAgent(EventEmitter):
             f" {data.get('error')}"
         )
 
-    async def end(self, unregister: bool = False):
+    async def end(self, unregister: bool = False) -> None:
         """
         Stops the agent: from the call on it executes no request that
         arrives, then announces itself offline and disconnects. serve()
@@ -306,9 +327,10 @@ class VrpcAgent(EventEmitter):
             self.emit("end")
             return
         if not runner.done():
-            if runner is asyncio.current_task():
+            current = asyncio.current_task()
+            if current is not None and runner is current:
                 # a function the agent serves ends it: serve() tells
-                runner.cancel()
+                current.cancel()
                 return
             await stop(runner, lambda: self._is_leaving)
         self._emit_end()
@@ -320,7 +342,7 @@ class VrpcAgent(EventEmitter):
             self.emit("end")
 
     @contextmanager
-    def batch(self):
+    def batch(self) -> Iterator[None]:
         """
         Holds the class infos back while a block makes and deletes instances,
         and publishes one per class at its end.
@@ -346,11 +368,14 @@ class VrpcAgent(EventEmitter):
     def create(
         self,
         class_name: str,
-        instance: str = None,
-        args: list = None,
+        instance: str | None = None,
+        args: Sequence[Any] | None = None,
         is_isolated: bool = False,
-    ):
-        """Creates a new instance locally and notifies clients."""
+    ) -> Any:
+        """
+        Creates an instance here, announces it, and returns the instance
+        itself. One that exists under the name is returned as it is.
+        """
         return VrpcAdapter.create(
             class_name=class_name, instance=instance, args=args, is_isolated=is_isolated
         )

@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=77.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,15 +8,16 @@ version = "3.1.0"
 description = "Asynchronous remote procedure calls for Python over MQTT"
 readme = {file = "README.md", content-type = "text/markdown"}
 requires-python = ">=3.11"
-license = {file = "LICENSE"}
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
     {name = "Dr. Burkhard C. Heisen", email = "burkhard.heisen@heisenware.com"}
 ]
-keywords = ["rpc", "mqtt", "async", "iot", "remote-procedure-call"]
+keywords = ["rpc", "mqtt", "asyncio", "iot", "remote-procedure-call", "remote-objects"]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: MIT License",
+    "Framework :: AsyncIO",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
@@ -25,11 +26,13 @@ classifiers = [
     "Programming Language :: Python :: 3.15",
     "Operating System :: OS Independent",
     "Topic :: Software Development :: Libraries :: Python Modules",
+    "Typing :: Typed",
 ]
 
 # Core dependencies needed to run the package
 dependencies = [
-    "aiomqtt>=2.0.0",
+    # before 2.5 a client whose broker is gone cannot be ended
+    "aiomqtt>=2.5.0",
     "nanoid>=2.0.0",
     "docstring-parser>=0.15",
     "pyee>=11.1.0"
@@ -46,7 +49,8 @@ test = [
     "pytest-asyncio",
     "pytest-mock",
     "paho-mqtt>=2.0",
-    "jsonschema>=4.0"
+    "jsonschema>=4.0",
+    "mypy"
 ]
 
 # Serves what a file registers: vrpc-agent-py -d <domain> -a <agent> -f adapter.py
@@ -55,8 +59,22 @@ vrpc-agent-py = "vrpc.__main__:main"
 
 [project.urls]
 Homepage = "https://vrpc.io"
+Documentation = "https://github.com/heisenware/vrpc-py#readme"
 Repository = "https://github.com/heisenware/vrpc-py"
 Issues = "https://github.com/heisenware/vrpc-py/issues"
+Changelog = "https://github.com/heisenware/vrpc-py/blob/master/CHANGELOG.md"
+
+# Tells type checkers that the package carries its own annotations (PEP 561)
+[tool.setuptools.package-data]
+vrpc = ["py.typed"]
+
+# `mypy` checks what the public functions promise
+[tool.mypy]
+files = ["vrpc"]
+
+[[tool.mypy.overrides]]
+module = ["nanoid", "jsonschema", "jsonschema.*"]
+ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

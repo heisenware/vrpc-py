@@ -1,15 +1,25 @@
 # vrpc/adapter.py
 
+"""
+VrpcAdapter keeps what a program offers - classes, and the instances made of
+them - and calls it for the requests an agent hands over.
+"""
+
+from __future__ import annotations
+
 import asyncio
 import concurrent.futures
 import importlib.util
 import inspect
 import json
 import logging
+import os
 import sys
 import typing
+from collections.abc import Callable, Sequence
 from functools import partial
 from pathlib import Path
+from typing import Any
 
 from docstring_parser import parse
 from nanoid import generate as nanoid
@@ -18,6 +28,7 @@ from pyee.asyncio import AsyncIOEventEmitter
 from . import _function_list, _json, _pattern, registrations
 from ._json import quoted
 from .registrations import Registrations
+from .types import MetaData
 
 logger = logging.getLogger(__name__)
 
@@ -48,25 +59,29 @@ _EMITTER_FUNCTIONS = {
 
 class VrpcAdapter:
     """
-    A Python implementation mirroring the capabilities of VrpcAdapter.js.
-    This class is not meant to be instantiated; it provides a static API.
+    Keeps what a program offers and calls it, as VrpcAdapter.js does. There
+    is one adapter for a program: the class is not instantiated, all its
+    functions are those of the class itself.
+
+        VrpcAdapter.register(Calc)
+        calc = VrpcAdapter.create("Calc", "calc-1", [4])
     """
 
     # --- Static Member Initialization ---
-    _function_registry = {}
-    _instances = {}
+    _function_registry: dict[str, dict[str, Any]] = {}
+    _instances: dict[str, dict[str, Any]] = {}
     _emitter = AsyncIOEventEmitter()
-    _callback = None
+    _callback: Callable[[dict[str, Any]], Any] | None = None
     _correlation_id = 0
     # Tells the promises of this process from those of every other (CALL-6)
     _process_id = nanoid(size=8)
     # The tasks that wait for promises: a loop does not keep them by itself
-    _pending = set()
+    _pending: set[Any] = set()
     # The book of who listens to which event (protocol, section 12)
-    _registrations = None
+    _registrations: Registrations | None = None
     _must_track_client = False
     # How long a deleted instance gets to give back what it holds, in seconds
-    dispose_timeout = 10
+    dispose_timeout: float = 10
     # Functions that should not be exposed via RPC
     _blacklist = {
         "__init__",
@@ -106,7 +121,9 @@ class VrpcAdapter:
         return (naming.parent if naming.is_file() else Path.cwd()) / path
 
     @classmethod
-    def add_plugin_path(cls, dir_path, max_level=float("inf")):
+    def add_plugin_path(
+        cls, dir_path: str | os.PathLike[str], max_level: float = float("inf")
+    ) -> None:
         """
         Runs the Python files of a directory and of those below it, as deep
         as told: what they register is offered.
@@ -126,20 +143,28 @@ class VrpcAdapter:
                 if levels > 0:
                     cls._add_plugins(path, levels - 1)
             elif path.suffix == ".py":
-                spec = importlib.util.spec_from_file_location(path.stem, path)
-                module = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(module)
+                cls._run_file(path)
+
+    @staticmethod
+    def _run_file(path):
+        """Runs a Python file as a module named like it, and returns that module"""
+        spec = importlib.util.spec_from_file_location(path.stem, path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Cannot load {path}")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
 
     @classmethod
     def register(
         cls,
-        code,
-        only_public=True,
-        schema=None,
-        meta=None,
-        include=None,
-        exclude=None,
-    ):
+        code: type | str,
+        only_public: bool = True,
+        schema: dict[str, Any] | None = None,
+        meta: MetaData | None = None,
+        include: Sequence[str] | None = None,
+        exclude: Sequence[str] | None = None,
+    ) -> None:
         """
         Registers a class, given as the class or as the path of the file that
         defines it: absolute, or from where the file is that registers it.
@@ -166,9 +191,7 @@ class VrpcAdapter:
             if not abs_path.is_file():
                 raise FileNotFoundError(f"No such file: {abs_path}")
             module_name = abs_path.stem
-            spec = importlib.util.spec_from_file_location(module_name, abs_path)
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
+            module = cls._run_file(abs_path)
 
             # the class named like its file, else the first the file defines
             found = getattr(module, module_name, None)
@@ -192,14 +215,14 @@ class VrpcAdapter:
     @classmethod
     def register_instance(
         cls,
-        obj,
-        class_name,
-        instance,
-        only_public=True,
-        meta=None,
-        include=None,
-        exclude=None,
-    ):
+        obj: object,
+        class_name: str,
+        instance: str,
+        only_public: bool = True,
+        meta: MetaData | None = None,
+        include: Sequence[str] | None = None,
+        exclude: Sequence[str] | None = None,
+    ) -> None:
         """
         Registers an object the program made itself as an instance of a
         class of that name. No request makes or deletes instances of it;
@@ -252,7 +275,7 @@ class VrpcAdapter:
 
         # a name that was another class's leaves that class
         replaced = cls._instances.get(instance)
-        is_moved = bool(replaced) and replaced["class_name"] != class_name
+        is_moved = replaced is not None and replaced["class_name"] != class_name
         if is_moved:
             cls._instance_gone(instance, replaced)
         cls._instances[instance] = {
@@ -260,12 +283,18 @@ class VrpcAdapter:
             "class_name": class_name,
             "is_isolated": False,
             "owner": None,
-            "told": bool(replaced) and not is_moved and replaced["told"],
+            "told": replaced is not None and not is_moved and replaced["told"],
         }
         cls._instance_new(instance)
 
     @classmethod
-    def create(cls, class_name, instance=None, args=None, is_isolated=False):
+    def create(
+        cls,
+        class_name: str,
+        instance: str | None = None,
+        args: Sequence[Any] | None = None,
+        is_isolated: bool = False,
+    ) -> Any:
         """
         Creates an instance and returns it. One that exists under the name is
         returned as it is: nothing is constructed (protocol, INST-4).
@@ -276,7 +305,7 @@ class VrpcAdapter:
         return cls._handle_create(json_obj, is_isolated)
 
     @classmethod
-    def delete(cls, instance):
+    def delete(cls, instance: str | object) -> bool:
         """
         Deletes an instance, given by its name or as the object itself, and
         returns whether there was one. What it holds it gives back through
@@ -291,7 +320,7 @@ class VrpcAdapter:
         return False
 
     @classmethod
-    def on(cls, event, listener):
+    def on(cls, event: str, listener: Callable[[dict[str, Any]], Any]) -> None:
         """
         Calls a function when something happens:
 
@@ -308,38 +337,46 @@ class VrpcAdapter:
         cls._emitter.on(event, listener)
 
     @classmethod
-    def once(cls, event, listener):
+    def once(cls, event: str, listener: Callable[[dict[str, Any]], Any]) -> None:
+        """Calls a function the next time something happens, see on()"""
         cls._emitter.once(event, listener)
 
     @classmethod
-    def off(cls, event, listener):
+    def off(cls, event: str, listener: Callable[[dict[str, Any]], Any]) -> None:
+        """Takes back a function given to on() or once()"""
         cls._emitter.remove_listener(event, listener)
 
     @classmethod
-    def remove_all_listeners(cls, event=None):
+    def remove_all_listeners(cls, event: str | None = None) -> None:
+        """Takes back every function given to on() or once(): of one event, or of all"""
         cls._emitter.remove_all_listeners(event)
 
     @classmethod
-    def get_meta_data(cls, class_name):
+    def get_meta_data(cls, class_name: str) -> MetaData:
+        """
+        What a class says about its functions, from its docstrings and the
+        `meta` of its registration; nothing for a class that is not offered
+        """
         entry = cls._function_registry.get(class_name)
         if entry and "meta" in entry:
             return entry["meta"]
         return {}
 
     @classmethod
-    def get_instance(cls, instance_name):
+    def get_instance(cls, instance_name: str) -> Any:
+        """The instance of that name itself; raises a ValueError when there is none"""
         entry = cls._instances.get(instance_name)
         if entry:
             return entry["instance"]
         raise ValueError(f"Could not find instance: {instance_name}")
 
     @classmethod
-    def get_available_classes(cls):
+    def get_available_classes(cls) -> list[str]:
         """The classes that are offered, in the order they were registered"""
         return list(cls._function_registry)
 
     @classmethod
-    def get_available_instances(cls, class_name):
+    def get_available_instances(cls, class_name: str) -> list[str]:
         """The shared instances of a class, in the order they were made"""
         return [
             name
@@ -348,11 +385,16 @@ class VrpcAdapter:
         ]
 
     @classmethod
-    def on_callback(cls, callback):
+    def on_callback(cls, callback: Callable[[dict[str, Any]], Any] | None) -> None:
+        """
+        Names the function that gets what a call has to tell after its
+        answer: the result of a promise, a callback, an event - each as the
+        message that is to be sent. An agent sets itself.
+        """
         cls._callback = callback
 
     @classmethod
-    def call(cls, json_string):
+    def call(cls, json_string: str) -> str:
         """
         Takes a request as a JSON string and returns the answer as one. What
         is not there at once - a promise, a callback, an event - goes to the

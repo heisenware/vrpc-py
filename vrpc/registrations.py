@@ -1,10 +1,19 @@
 # vrpc/registrations.py
 
+"""
+The book an agent keeps of who listens to which event, and Registration:
+what an event function returns to say how its call is undone.
+"""
+
+from __future__ import annotations
+
 import asyncio
 import inspect
 import json
 import re
 import time
+from collections.abc import Awaitable, Callable
+from typing import Any
 
 PENDING = "pending"  # the first call is still running (a coroutine)
 LIVE = "live"
@@ -60,7 +69,13 @@ class Registration:
     :param value: what a caller gets for an answer instead of True
     """
 
-    def __init__(self, close, greet=None, ended=None, value=_NOTHING):
+    def __init__(
+        self,
+        close: Callable[[], Any],
+        greet: Callable[..., Any] | None = None,
+        ended: Awaitable[Any] | None = None,
+        value: Any = _NOTHING,
+    ) -> None:
         self._close = close
         if greet is not None:
             self.greet = greet
@@ -69,7 +84,8 @@ class Registration:
         if value is not _NOTHING:
             self.value = value
 
-    def close(self):
+    def close(self) -> Any:
+        """Undoes the call; what it returns is awaited if it is to be awaited"""
         return self._close()
 
 

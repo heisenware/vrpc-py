@@ -1,5 +1,11 @@
 # vrpc/errors.py
 
+"""What a call raises when its agent answered a failure"""
+
+from __future__ import annotations
+
+from typing import Any
+
 
 class RemoteError(RuntimeError):
     """
@@ -14,7 +20,15 @@ class RemoteError(RuntimeError):
     the text.
     """
 
-    def __init__(self, error, agent, context, function):
+    # the agent, the instance or class that was called, the function, and
+    # what the agent said, without the call in front
+    vrpc: dict[str, Any]
+    # what the agent named as the cause, if anything
+    cause: Any
+
+    def __init__(
+        self, error: str | dict[str, Any], agent: str, context: str, function: str
+    ) -> None:
         # agents of other languages and older ones send a plain string
         # (MSG-7), others the message and its cause
         if isinstance(error, dict):

@@ -81,11 +81,16 @@ listed under "Changed" and "Removed".
 - Adapter: the events `register`, `instanceNew`, `instanceGone` and
   `disposeFailed`, `once()` and `remove_all_listeners()`
 - `vrpc.__version__`
+- The package is typed: every public function is annotated, `vrpc.types`
+  names the shapes of what the library takes and returns (`ClassInfo`,
+  `Subscription`, `CallAllEntry`, `VrpcProxy` and others), and editors and
+  type checkers use both
 
 ### Changed
 
 - Python 3.11 or newer is needed, the versions Python itself still supports.
-  On an older Python pip keeps installing 3.0.3
+  On an older Python pip keeps installing 3.0.3. aiomqtt 2.5 or newer is
+  needed as well: before, a client whose broker was gone could not be ended
 - `agent.serve()` no longer raises when the broker cannot be reached: it
   keeps trying, and `offline`, `close`, `reconnect` and `error` tell.
   `end()` makes it return
